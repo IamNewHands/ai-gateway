@@ -1305,20 +1305,51 @@ async function refreshOauthTokenBrowser(env: Env, providerId: string, cfg: OAuth
  */
 export const OAUTH_EXPIRES_IN_MAX_MS = 10 * 365 * 24 * 60 * 60 * 1000
 
+/**
+ * 刷新失败的结构化原因（2026-12-04）。
+ *
+ * 为什么需要它：旧实现把「!res.ok / code!==0 / 无 accessToken / 异常」一律折成 null，
+ * 上游给的 `{code,msg}`（12153 invalid_grant = RT 已被别处轮换、10101 产品线不匹配）
+ * 被直接丢弃，面板只剩一行「http 401」，用户无法判断该重登、换号还是重试。
+ */
+export interface TokenRefreshFailure {
+  /** 失败阶段：无 RT / 无端点 / 网络异常 / HTTP 非 2xx / 信封异常 */
+  stage: 'no_refresh_token' | 'no_endpoint' | 'network' | 'http' | 'envelope'
+  /** HTTP 状态码（网络层失败为 0） */
+  status: number
+  /** 上游业务码（无信封时为 null） */
+  code: number | null
+  /** 上游 msg 或异常信息（已截断到 200 字符） */
+  message: string
+}
+
+/** 刷新失败文案截断（与 describeHttpFailure 同口径 200 字符）。 */
+function clipRefreshMessage(s: string): string {
+  const t = (s || '').replace(/\s+/g, ' ').trim()
+  return t.length > 200 ? `${t.slice(0, 200)}…` : t
+}
+
 export async function refreshBrowserTokenState(
   env: Env,
   providerId: string,
   cfg: OAuthDeviceConfig,
-  state: OAuthTokenState
+  state: OAuthTokenState,
+  out?: { failure?: TokenRefreshFailure }
 ): Promise<OAuthTokenState | null> {
-  if (!state?.refresh_token) return null
+  const fail = (f: TokenRefreshFailure): null => {
+    if (out) out.failure = f
+    console.warn(`[oauth-refresh] provider=${providerId} 刷新失败 stage=${f.stage} status=${f.status} code=${f.code ?? '-'}: ${f.message}`)
+    return null
+  }
+  if (!state?.refresh_token) {
+    return fail({ stage: 'no_refresh_token', status: 0, code: null, message: '无 refresh_token，无法刷新' })
+  }
   try {
     // 按 token 的 JWT iss 判断域：Global 账号必须用 workbuddy.ai 刷新端点，否则 401
     const realm = detectTokenRealm(state.access_token) === 'global' ? 'global' : 'cn'
     const refreshUrl = browserRefreshUrl(cfg, realm)
     if (!refreshUrl) {
-      console.warn(`[oauth-refresh] provider=${providerId} 国际版 token 但未配置 globalRefreshTokenUrl，跳过刷新`)
-      return null
+      return fail({ stage: 'no_endpoint', status: 0, code: null, message: `realm=${realm} 未配置刷新端点` })
     }
     const res = await fetch(refreshUrl, {
       method: 'POST',
@@ -1329,10 +1360,32 @@ export async function refreshBrowserTokenState(
       body: '',
       signal: AbortSignal.timeout(15000),
     })
-    if (!res.ok) return null
+    if (!res.ok) {
+      // 上游失败体必须读出来：Keycloak 会回 {"code":12153,"msg":"invalid_grant: ..."}，
+      // 旧实现直接 return null，调用方只看到「http 401」——分不清 RT 已被别处轮换、
+      // 产品线不匹配还是网关抽风，只能一律叫用户重登。
+      const text = await res.text().catch(() => '')
+      let code: number | null = null
+      let msg = text
+      try {
+        const parsed = JSON.parse(text) as CodeBuddyEnvelope
+        if (parsed && typeof parsed === 'object') {
+          code = typeof parsed.code === 'number' ? parsed.code : null
+          msg = String(parsed.msg ?? text)
+        }
+      } catch { /* 非 JSON（网关 HTML 页）：原样留文本 */ }
+      return fail({ stage: 'http', status: res.status, code, message: clipRefreshMessage(msg) })
+    }
 
     const env_resp = (await res.json().catch(() => null)) as CodeBuddyEnvelope<CodeBuddyTokenData> | null
-    if (!env_resp || env_resp.code !== 0 || !env_resp.data?.accessToken) return null
+    if (!env_resp || env_resp.code !== 0 || !env_resp.data?.accessToken) {
+      return fail({
+        stage: 'envelope',
+        status: res.status,
+        code: env_resp && typeof env_resp.code === 'number' ? env_resp.code : null,
+        message: clipRefreshMessage(String(env_resp?.msg ?? '响应缺少 accessToken')),
+      })
+    }
 
     const tok = env_resp.data
     const now = Date.now()
@@ -1351,8 +1404,8 @@ export async function refreshBrowserTokenState(
       // R5：刷新后必须保留/更新 cookie jar——browser 模式上游 API 依赖 cookie 会话
       cookies: res.headers.get('Set-Cookie') || state.cookies,
     }
-  } catch {
-    return null
+  } catch (e) {
+    return fail({ stage: 'network', status: 0, code: null, message: clipRefreshMessage((e as Error)?.message || String(e)) })
   }
 }
 

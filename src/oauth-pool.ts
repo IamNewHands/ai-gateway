@@ -30,6 +30,7 @@
 import type { Env, OAuthDeviceConfig, OAuthTokenState, PackageInfo, Provider } from './types'
 import { CREDIT_EXPIRY_WINDOW_MS, soonestPackageExpiryAt } from './credit-expiry'
 import { OAUTH_POOL_KV_PREFIX, decodeJwtUid, readOauthToken, refreshBrowserTokenState } from './oauth'
+import type { TokenRefreshFailure } from './oauth'
 import { nextDay4AMMs, parseJwtClaims } from './workbuddy-upstream'
 import { formatRemaining } from './remaining'
 
@@ -785,22 +786,63 @@ function pickEarliestCoolingFallback(
   return best
 }
 
-/** 刷新池内某账号 token（写回池），返回刷新后的账号或 null。 */
+/**
+ * 刷新池内某账号 token（写回池），返回刷新后的账号或 null。
+ *
+ * opts.onFailure：刷新失败时回调结构化原因（上游 code/msg），供签到面板透出
+ * 「RT 已被别处轮换 / 产品线不匹配 / 网络」——旧实现只返回 null，面板只剩 http 401。
+ *
+ * ## 写回必须按 uid 合并（2026-12-04，丢失更新修复）
+ *
+ * 旧实现：读整池快照 → await 上游刷新（最长 15s）→ 把整份快照写回。KV 无 CAS，而写池的
+ * 不止这里——Cron 保活、请求热路径的冷却/errCount/credits、签到回写都在写。刷新期间别人
+ * 写进去的新 token 会被这次「整体覆盖」静默吞掉：被覆盖账号的 refresh_token 已被上游
+ * Keycloak 轮换过（本地却退回旧值），此后刷新恒失败 → 只能重新登录。
+ * 现改为两阶段：刷新阶段不持有快照，提交阶段**重新读池**，只按 uid 打 token/updatedAt 补丁。
+ * 覆盖窗口从「整个刷新过程」压到「一次 KV get→put」（毫秒级）。
+ * 同款修法见 oauth.ts refreshAllBrowserPoolTokens（两阶段提交注释）。
+ */
 export async function refreshOauthPoolAccount(
   env: Env,
   providerId: string,
   uid: string,
-  cfg: OAuthDeviceConfig
+  cfg: OAuthDeviceConfig,
+  opts?: { onFailure?: (f: TokenRefreshFailure) => void }
 ): Promise<OAuthPoolAccount | null> {
+  // 读池只为拿该账号的当前 token 去刷新；**不**把它当作写回依据
   const pool = await readOauthPool(env, providerId)
   const acc = pool.find((a) => a.uid === uid)
   if (!acc || !acc.token?.refresh_token) return null
-  const fresh = await refreshBrowserTokenState(env, providerId, cfg, acc.token)
-  if (!fresh) return null
-  acc.token = fresh
-  acc.updatedAt = Date.now()
-  await writeOauthPool(env, providerId, pool)
-  return acc
+  const out: { failure?: TokenRefreshFailure } = {}
+  const fresh = await refreshBrowserTokenState(env, providerId, cfg, acc.token, out)
+  if (!fresh) {
+    if (out.failure) opts?.onFailure?.(out.failure)
+    return null
+  }
+  const now = Date.now()
+
+  // 提交阶段：重读最新池，只给本账号打补丁。读失败/坏数据时**放弃写回**——
+  // 宁可不落盘，也不能用空池覆盖真实账号（那才是真正的数据损失）。
+  let merged: OAuthPoolAccount | null = null
+  try {
+    const raw = await env.KV.get(poolKey(providerId))
+    const parsed = raw ? (JSON.parse(raw) as unknown) : []
+    if (!Array.isArray(parsed)) throw new Error('oauth pool is not an array')
+    for (const a of parsed as OAuthPool) {
+      if (!a || typeof a !== 'object' || a.uid !== uid) continue
+      a.token = fresh
+      a.updatedAt = now
+      merged = a
+      break
+    }
+    // 账号在刷新期间被删除/换号：不复活它，返回刷新结果供调用方本轮继续用
+    if (!merged) return { ...acc, token: fresh, updatedAt: now }
+    await writeOauthPool(env, providerId, parsed as OAuthPool)
+  } catch {
+    // 写回失败：内存里仍返回新 token，本轮请求可用；下一轮会再次刷新
+    return { ...acc, token: fresh, updatedAt: now }
+  }
+  return merged
 }
 
 /** 冷却账号至 now+ms（清零 errCount 与模型级限流痕迹）。 */

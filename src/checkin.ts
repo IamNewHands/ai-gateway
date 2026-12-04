@@ -18,7 +18,7 @@ import { Context } from 'hono'
 import type { Env, Provider, CheckinResult, ApiResponse, PackageInfo } from './types'
 import { KV_KEYS, CHECKIN_RESULT_TTL_SEC, OAUTH_TOKEN_REFRESH_MARGIN_MS } from './config'
 import { getProviders } from './storage'
-import { getOauthAccessToken, detectTokenRealm, refreshQoderTokenPair, refreshOauthToken, readOauthToken } from './oauth'
+import { getOauthAccessToken, detectTokenRealm, refreshQoderTokenPair, refreshOauthToken, readOauthToken, type TokenRefreshFailure } from './oauth'
 import { writeLog } from './admin'
 import { isQoderFlow } from './qoder/proxy'
 import { fetchQoderCheckinStatus, performQoderCheckin, fetchQoderUserResource, fetchQoderPaymentType, fetchQoderUserInfo, buildQoderPacks, legacyQoderAddonExpireAt, normalizeQoderRealm, realmHasLegacyCheckin, qoderMachineHeadersState, proEligibility, proClaim, QODER_PRO_REWARD_CREDIT, type QoderRealm, type QoderProClaimResult } from './qoder/billing'
@@ -145,17 +145,29 @@ interface AuthRecovery {
   token(): string
   /** 透传给 billingCall 的自救钩子 */
   onAuthRejected: AuthRejectedHandler
+  /**
+   * 最近一次自救刷新**失败**的结构化原因（未尝试或成功时为 null）。
+   *
+   * 为什么要有：刷新失败以前只折成 null，签到结果只剩「上游网关鉴权拒绝…需重新登录」，
+   * 面板分不清「RT 已被别处轮换」（该重登）与「产品线不匹配」（该换号）或网络抖动（该重试）。
+   */
+  refreshFailure(): TokenRefreshFailure | null
 }
 
 /**
  * 构造 AuthRecovery。`refresh` 返回新 access_token，或 null（refresh_token 已失效）。
  * 刷新失败也标记为"已尝试"，避免同一轮里对上游重复打无效刷新。
  */
-function createAuthRecovery(initialToken: string, refresh: () => Promise<string | null>): AuthRecovery {
+function createAuthRecovery(
+  initialToken: string,
+  refresh: () => Promise<string | null>,
+  getFailure?: () => TokenRefreshFailure | null
+): AuthRecovery {
   let current = initialToken
   let attempted = false
   return {
     token: () => current,
+    refreshFailure: () => (attempted ? (getFailure?.() ?? null) : null),
     onAuthRejected: async () => {
       if (attempted) return current
       attempted = true
@@ -169,6 +181,22 @@ function createAuthRecovery(initialToken: string, refresh: () => Promise<string 
       return fresh
     },
   }
+}
+
+/**
+ * 把刷新失败原因整形为面板可读的一行（供签到结果 message 拼接）。
+ * 例：`http 401 code=12153: 400 Bad Request: invalid_grant: Invalid refresh token`
+ */
+export function describeRefreshFailure(f: TokenRefreshFailure): string {
+  const head = f.stage === 'network'
+    ? '网络异常'
+    : f.stage === 'no_refresh_token'
+      ? '无 refresh_token'
+      : f.stage === 'no_endpoint'
+        ? '未配置刷新端点'
+        : `http ${f.status}`
+  const codePart = f.code === null ? '' : ` code=${f.code}`
+  return `${head}${codePart}: ${f.message}`
 }
 
 /** 查询签到状态。依次试两个端点（CPA fallback 模式）。 */
@@ -735,14 +763,17 @@ async function checkinOauthPoolAccount(
   // 那种情况下 token 明明还有几十天寿命（2026-10-25 实测 exp 剩 22.9 天），
   // 但 APISIX 在鉴权阶段就 401。故这里额外挂一个"按需刷新"句柄：只在真吃到
   // 网关 401 时才打一次 refresh（含写回池），并把新 token 用于同轮后续请求。
+  let refreshFailure: TokenRefreshFailure | null = null
   const auth = createAuthRecovery(token, async () => {
     try {
-      const refreshed = await refreshOauthPoolAccount(env, provider.id, account.uid, provider.oauth!)
+      const refreshed = await refreshOauthPoolAccount(env, provider.id, account.uid, provider.oauth!, {
+        onFailure: (f) => { refreshFailure = f },
+      })
       return refreshed?.token.access_token || null
     } catch {
       return null
     }
-  })
+  }, () => refreshFailure)
   token = auth.token()
 
   const claims = decodeWorkbuddyClaims(token)
@@ -863,7 +894,10 @@ async function checkinOauthPoolAccount(
   if (!base.todayCheckedIn) {
     const res = await performCheckin(token, 'cn', env, { onAuthRejected: auth.onAuthRejected })
     base.success = res.success
-    base.message = res.message
+    // 失败时把刷新失败的上游原因并进文案：只写「需重新登录」时用户无从判断是 RT 被
+    // 别处轮换（该重登）、产品线不匹配（该换号）还是网络抖动（该重试）。
+    const rf = res.success ? null : auth.refreshFailure()
+    base.message = rf ? `${res.message}；刷新失败：${describeRefreshFailure(rf)}` : res.message
     base.reason = res.success ? (res.already ? 'already' : 'ok') : 'fail'
     base.lastCheckinAt = now
     if (res.success) base.todayCheckedIn = true
