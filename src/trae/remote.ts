@@ -884,23 +884,40 @@ export async function createRemoteSession(
 
   const text = await resp.text().catch(() => '')
   if (resp.status >= 400) {
-    const err = new Error(`Trae remote create_session [${resp.status}]: ${text.slice(0, 500)}`) as Error & { kind?: TraeErrKind; status?: number; msg?: string; parallelLimit?: boolean }
+    const err = new Error(`Trae remote create_session [${resp.status}]: ${text.slice(0, 500)}`) as Error & { kind?: TraeErrKind; status?: number; msg?: string; parallelLimit?: boolean; busyRetryAfterMs?: number }
     ;(err as any).kind = resp.status === 401 ? 'session_dead' : resp.status === 429 ? 'soft_rate' : 'server'
     ;(err as any).status = resp.status
     ;(err as any).msg = text.slice(0, 500)
     /**
-     * 上游**并发会话上限**（`solo_agent_parallel_limit`，实测 `limit:2 / running:2`）。
+     * 上游**并发会话上限**，实测两种形态：
      *
-     * 这是**账号资源被占满**，不是账号坏了，也不是请求有问题，因此三件事都要区分开：
+     * ```json
+     * {"code":991502,"reason":"solo_agent_parallel_limit","limit":2,"running":2}
+     * {"code":991210,"error":{"reason":"operation_in_progress","retry_after_seconds":1},
+     *  "message":"operation_in_progress"}
+     * ```
+     *
+     * 两者语义相同：**账号的并发槽位已被占满**，不是账号坏了，也不是请求有问题。
+     * 三件事都要区分开：
      *  - 不该长冷却（账号是好的，槽位很快会释放）；
-     *  - 不该换档位（换 executor 换不掉「该账号还有 2 个会话在跑」这个事实）；
-     *  - 只该**换号**（源侧 `main.py:7159` 同款：`solo_agent_parallel_limit` → rotating account）。
+     *  - 不该换档位（换 executor 换不掉「该账号还有会话在跑」这个事实）；
+     *  - 只该**换号**或**短暂等待后重试**。
      *
-     * 更要命的是它常常是**我们自己的漏**造成的：每次放弃会话而不 stop，就会占住一个槽位，
-     * 积满 2 个之后新建的会话只会排队、executor 永远不启动（表现为「只发心跳」）。
+     * ⚠️ 2026-12-10 现场：`991210` 此前**没被识别**（判据里只有 `991502`），于是落到
+     * `kind='server'` → `noteTraeError` 累计 errCount。三次轮转全撞同一个账号族的
+     * `operation_in_progress`，账号被连续记错，最终整轮退化成 503。这才是那条报错的真因：
+     * 上游在说「稍等」，网关却当成「这台服务器坏了」。
+     *
+     * `retry_after_seconds` 是上游明确给出的等待时长，比任何本地猜测都准 —— 读出来交给
+     * 调用方做一次短等待重试（见 `proxy.ts` 的 `busyRetryAfterMs` 分支）。
      */
-    if (text.includes('solo_agent_parallel_limit') || text.includes('991502')) {
+    if (text.includes('solo_agent_parallel_limit') || text.includes('991502') || text.includes('991210') || text.includes('operation_in_progress')) {
       ;(err as any).parallelLimit = true
+      const afterSec = Number(/"?retry_after_seconds"?\s*:\s*(\d+(?:\.\d+)?)/.exec(text)?.[1])
+      if (Number.isFinite(afterSec) && afterSec > 0) {
+        // 夹到 [200ms, 5s]：太短等于空转，太长会吃掉 Workers 的请求预算。
+        ;(err as any).busyRetryAfterMs = Math.min(5_000, Math.max(200, Math.round(afterSec * 1000)))
+      }
     }
     throw err
   }

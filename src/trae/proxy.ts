@@ -854,6 +854,8 @@ async function proxyTraeRemoteRequest(
       let usedTier = agentType
       let terminalResponse: Response | null = null
       let tierFallbackUsed = false
+      /** 上游 `retry_after_seconds` 的原地重试用掉了没有（每账号每请求最多一次）。 */
+      let busyRetried = false
 
       for (const tier of tiers) {
         if (session) break
@@ -993,9 +995,30 @@ async function proxyTraeRemoteRequest(
               }
             })())
           }
-          // 并发上限是「账号资源被占满」，换 executor 换不掉占用 → 直接换号
-          //（源侧 `main.py:7159` 同款：solo_agent_parallel_limit → rotating account）。
+          // 并发槽位占满（`solo_agent_parallel_limit` 991502 / `operation_in_progress`
+          // 991210）：账号资源被占满，换 executor 换不掉占用。
           const parallelLimit = (e as { parallelLimit?: boolean }).parallelLimit === true
+          /**
+           * 上游明确给了 `retry_after_seconds` 时，**原地等一次**再重试同账号同档位。
+           *
+           * 为什么不直接换号：三个账号同时被占满时，换号只是把同样的 409 在另一个账号上
+           * 再撞一遍（2026-12-10 现场正是如此 —— 三个 uid 各撞一次 `operation_in_progress`，
+           * 最后整轮 503）。上游说「1 秒后就好」，等 1 秒的成功率远高于换号。
+           *
+           * 只重试一次（`busyRetried`），且不消耗账号轮转位：这是同一账号的同一个请求。
+           * 等待期间不罚号 —— 它既没坏、也没限流，只是忙。
+           */
+          const busyAfterMs = (e as { busyRetryAfterMs?: number }).busyRetryAfterMs
+          if (parallelLimit && typeof busyAfterMs === 'number' && busyAfterMs > 0 && !busyRetried) {
+            busyRetried = true
+            const msg = `[trae-remote] provider=${provider.id} uid=${account.uid} model=${configName}`
+              + ` phase=busy-retry tier=${tier} wait=${busyAfterMs}ms`
+              + ` reason=${((e as Error).message || String(e)).slice(0, 120)}`
+            console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含凭据
+            writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响流 */ })
+            await new Promise((r) => setTimeout(r, busyAfterMs))
+            continue
+          }
           // Agent 起步失败（**建会话**失败 或 **迟迟没有首个模型事件**）→ 换 Work 档位再试一次。
           if (tier === 'solo_agent_remote' && !tierFallbackUsed && !parallelLimit) {
             tierFallbackUsed = true
@@ -1006,8 +1029,14 @@ async function proxyTraeRemoteRequest(
             writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响流 */ })
             continue
           }
+          // 并发槽位占满（991502 / 991210）**不罚号**：账号没坏、也没限流，只是忙。
+          // 此前它会带着 `kind='server'` 落到 `noteTraeError` 累计 errCount —— 三个账号
+          // 各撞一次就把池刷成「连续错误」并触发 10 分钟冷却，于是「上游让我稍等」被网关
+          // 翻译成「账号不可用」，最后报 503。这里必须绕开罚号，只换号。
           const kind = (e as any).kind || 'transport'
-          await applyChatError(env, provider.id, account.uid, kind, cd)
+          if (!parallelLimit) {
+            await applyChatError(env, provider.id, account.uid, kind, cd)
+          }
           // 请求侧参数错是本请求的终态：换号也会撞同一校验，继续轮转只会白扔健康号。
           if (kind === 'client_params') {
             terminalResponse = traeClientParamsError((e as any).msg || (e as Error).message || '', (e as any).status || 400)
@@ -1209,6 +1238,25 @@ async function proxyTraeRemoteRequest(
       503,
       'upstream_unreachable',
       'TRAE Remote 上游连接超时/中断（账号未被惩罚，非账号池问题）：' + (lastErr?.message || '')
+    )
+  }
+  /**
+   * 全部账号都在忙（并发槽位占满）：这是**可重试**状态，不是账号池坏了。
+   *
+   * 报 `upstream_busy` 而不是 `no_healthy_account`：后者会让用户去查账号池（池是健康的），
+   * 前者直接说明「上游并发满了，稍后重试」。状态码仍用 503 —— 客户端按可重试 5xx 处理，
+   * 语义与现有重试策略一致。
+   */
+  if ((lastErr as { parallelLimit?: boolean })?.parallelLimit === true) {
+    const msg = `[trae-remote] provider=${provider.id} model=${configName}`
+      + ` end=503 upstream_busy attempts=${tried.size}`
+      + ` err=${(lastErr?.message || '').slice(0, 160)}`
+    console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含凭据
+    writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响响应 */ })
+    return openaiError(
+      503,
+      'upstream_busy',
+      'TRAE 上游并发会话已满（账号未被惩罚）：' + (lastErr?.message || '')
     )
   }
   return openaiError(
