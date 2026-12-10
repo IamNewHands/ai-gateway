@@ -528,8 +528,19 @@ TRAE 思考模型在推理阶段可能 15~20s 不发数据，客户端（AI SDK 
 - 遗留观察（不是本次要改的）：qoder 池 `uid` 在缺 `user_id` 时用 `access_token.slice(0,16)` 兜底
   （`src/qoder/pool.ts:177`），而 `src/oauth.ts:1649` 会打它的前 8 字符。它是账号身份键（KV 键、
   面板行 id），换成哈希等于改身份、要迁移存量池，故保留；只是「半截 token 进日志」这层风险要知道。
-- 想一劳永逸只有两条路，都属人的决定、不默认做：advanced setup 的 `codeql-config.yml` 里
-  `query-filters: - exclude: id: js/clear-text-logging`（等于整仓放弃该查询），或自维护一份改过 source 的查询副本。
+- **2026-12-10 轮**：又新出 31 条同类告警（`trae/proxy.ts` 20、`proxy.ts` 2、`qoder` 2、`trae/admin.ts` 1、
+  `oauth.ts` 1 等），逐条读完日志构造确认只打 provider id / uid / 模型名 / 字符计数 / 错误码 / 上游文本片段后
+  dismiss，open 归零。
+- **2026-12-10 已采纳「一劳永逸」的第一条路**（用户明确要求）：从 default setup 切到 advanced setup，
+  `.github/codeql/codeql-config.yml` 里 `query-filters: - exclude: id: js/clear-text-logging`。
+  同时新增 `.github/workflows/codeql.yml` 覆盖 `javascript-typescript` / `python` / `actions` 三个语言
+  （与原先 default setup 的语言集合一致），weekly cron 对齐周一，权限 `contents: read` + `security-events: write`。
+  实测：`rules_count` 87 → 86，同一份代码 `results_count` 67 → 5，且新提交上该规则**零命中**。
+  **仓库侧必须同步 `PATCH /code-scanning/default-setup {"state":"not-configured"}`** —— 两套配置不能并存，
+  只推 workflow 不关 default setup 会互相覆盖/报错。
+  **代价**：CodeQL 不再帮我们抓真实的凭据落日志。真正的兜底是代码层显式脱敏
+  （`src/admin.ts` 的 `sanitizeLogText`、`src/trae/resource-upload.ts` 的 `redactCredentials`），
+  新增日志路径时**必须**自己确认不含 token —— 不再有这条查询在最后兜。
 - 真修的例子（本轮）：`src/pages-inline-script.test.ts` 内联脚本抽取正则改 `<\/script\s*\/?>`，
   修掉 `js/bad-tag-filter`（原来漏掉 `</script >` 这类结束标签 → 少校验一段客户端脚本）。
 
