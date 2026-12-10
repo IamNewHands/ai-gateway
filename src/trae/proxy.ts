@@ -1371,12 +1371,17 @@ export async function proxyTraeChatRequest(
   // 此前这条路径把 `low` / `xhigh` 原样发出去：两者都不是上游词汇，会被忽略，
   // 于是「想更快」和「想更强」两个方向同时静默失效。
   if (!soloEffortApplied) {
+    // ⚠️ 原始词必须在**翻译前**取：`applySoloReasoningEffort` 返回的新 body 里
+    // `reasoning_effort` 已经是上游拼写（`low` → `light`），翻译后再读只会读到 `light`，
+    // 日志就变成 `solo_wire=light req=light` —— 看着像"客户端本来就发 light"，
+    // 恰好把「翻译真的发生过」这个唯一证据抹掉。
+    const rawEffortBefore = rawRequestedEffort(body)
     const [effortBody, soloEffort] = applySoloReasoningEffort(body, effortOpts)
     body = effortBody
     soloEffortApplied = soloEffort
     if (soloEffort) {
       const msg = `[trae-effort] provider=${provider.id} model=${configName}`
-        + ` solo_wire=${soloEffort} req=${rawRequestedEffort(body) || '(none)'}`
+        + ` solo_wire=${soloEffort} req=${rawEffortBefore || '(none)'}`
       console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）：仅档位与模型名，无凭据
       writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响转发 */ })
     }

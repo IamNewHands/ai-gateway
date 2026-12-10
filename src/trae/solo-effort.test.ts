@@ -28,6 +28,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   applySoloReasoningEffort,
+  rawRequestedEffort,
   soloWireEffort,
 } from './reasoning-effort'
 
@@ -110,6 +111,23 @@ describe('applySoloReasoningEffort：写进 SOLO 请求体顶层', () => {
     const [body] = applySoloReasoningEffort(input)
     expect(input['reasoning_effort']).toBe('low')
     expect(body['reasoning_effort']).toBe('light')
+  })
+
+  /**
+   * 日志字段 `req=` 必须取**翻译前**的原始词。
+   *
+   * 2026-12-10 16:22 现场暴露过这个 bug：日志写成 `solo_wire=light req=light`，
+   * 而客户端发的是 `low`。翻译后 body 里的值已经是 `light`，再读就只能读到 `light` ——
+   * 恰好把「翻译真的发生过」这个唯一证据抹掉，看日志的人会以为客户端本来就发 `light`。
+   */
+  it('翻译前取原始词才能看到 req=low（日志证据不能自我抹除）', () => {
+    const input = { ...base, reasoning_effort: 'low' }
+    const rawBefore = rawRequestedEffort(input)
+    const [body, wire] = applySoloReasoningEffort(input)
+    // 翻译后 body 里的值变了 —— 所以必须提前取
+    expect(rawRequestedEffort(body)).toBe('light')
+    expect(rawBefore).toBe('low')
+    expect(wire).toBe('light')
   })
 
   it('兼容 reasoning.effort / thinking.level 三种入口', () => {
