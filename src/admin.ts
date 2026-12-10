@@ -29,6 +29,7 @@ import { probeMcpServers } from './mcp-gateway'
 import { MAX_ADMIN_REQUEST_BYTES, readOptionalJSONLimited, readStrictJSONLimited } from './request-body'
 import { applyUpstreamHeaders, normalizeUpstreamHeaders, normalizeUpstreamUserAgent } from './upstream-user-agent'
 import { isTraeProvider, testTraeCredential, testTraeModel } from './trae/proxy'
+import { normalizeSoloFunction, type TraeChatFunction } from './trae/constants'
 import { diagnoseOpenCodeKey, fetchOpenCodeModels, isOpenCodeProvider, resolveOpenCodeUrls, testOpenCodeModel } from './opencode'
 import type { OpenCodeKeyStatus } from './opencode'
 // OpenCode 每个 Key 的检查留档：写 KV、面板读同一份。文案与色调由 key-state 提供，
@@ -288,15 +289,37 @@ function normalizeTraeRemoteEffort(value: unknown): string | undefined {
 }
 
 /**
- * 归一 SOLO/IDE 函数作用域（`solo_work_lite` / `chat_v3` / `solo_agent`）。
+ * 归一 SOLO/IDE 函数作用域（`solo_work_remote` / `solo_work_lite` / `solo_agent_remote` /
+ * `chat_v3` / `solo_coder`）。
  *
  * 非法值 / 空值一律视为「未设置」= 走默认作用域（`solo_work_lite`），保证旧配置与
  * 前端未渲染该字段时行为不变。见 `Provider.traeSoloFunction`。
+ *
+ * 名单对齐 `dsh-connect-trae` 的 `TRAE_CHANNEL_PRIORITY`（`llm_utils_chat` 真正接受的
+ * chat function）。**`solo_agent` 不在名单里**：它是 Remote-agent roster，用它发 chat
+ * 请求一律 4011（实测见 constants.ts 的 TRAE_CHAT_FUNCTIONS 注释）。
  */
-function normalizeTraeSoloFunction(value: unknown): 'solo_work_lite' | 'chat_v3' | 'solo_agent' | undefined {
-  return typeof value === 'string' && ['solo_work_lite', 'chat_v3', 'solo_agent'].includes(value)
-    ? (value as 'solo_work_lite' | 'chat_v3' | 'solo_agent')
-    : undefined
+function normalizeTraeSoloFunction(value: unknown): TraeChatFunction | undefined {
+  return normalizeSoloFunction(value)
+}
+
+/**
+ * 归一「按模型的 function 覆盖表」：只保留合法的模型名 → 合法 function 对。
+ *
+ * 为什么需要：作用域目录互不包含，提供商级只能选一个，选完必然有一批模型 4001。
+ * `dsh-connect-trae` 给每个模型单独记 `wireFunction`，这里用同样的语义落成一张表。
+ * 非法项丢弃（不报错），全空则返回 undefined（= 不启用覆盖）。
+ */
+function normalizeTraeModelFunctions(value: unknown): Record<string, TraeChatFunction> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: Record<string, TraeChatFunction> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const model = typeof k === 'string' ? k.trim() : ''
+    if (!model) continue
+    const fn = normalizeSoloFunction(v)
+    if (fn) out[model] = fn
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /**
@@ -426,6 +449,7 @@ export async function handleCreateProvider(c: Context<AppEnv>) {
     traeRemoteReasoningEffort: normalizeTraeRemoteEffort(body.traeRemoteReasoningEffort),
     traeRemoteMaxMode: body.traeRemoteMaxMode,
     traeSoloFunction: normalizeTraeSoloFunction(body.traeSoloFunction),
+    traeModelFunctions: normalizeTraeModelFunctions(body.traeModelFunctions),
     traeEffortHighAsMax: body.traeEffortHighAsMax ?? undefined,
     traeThinkEffortPrompt: body.traeThinkEffortPrompt ?? undefined,
     accountSpread: body.accountSpread,
@@ -510,6 +534,7 @@ export async function handleUpdateProvider(c: Context<AppEnv>) {
   if (body.traeRemoteReasoningEffort !== undefined) updates.traeRemoteReasoningEffort = normalizeTraeRemoteEffort(body.traeRemoteReasoningEffort) ?? undefined
   if (body.traeRemoteMaxMode !== undefined) updates.traeRemoteMaxMode = body.traeRemoteMaxMode ?? undefined
   if (body.traeSoloFunction !== undefined) updates.traeSoloFunction = normalizeTraeSoloFunction(body.traeSoloFunction) ?? undefined
+  if (body.traeModelFunctions !== undefined) updates.traeModelFunctions = normalizeTraeModelFunctions(body.traeModelFunctions)
   if (body.traeEffortHighAsMax !== undefined) updates.traeEffortHighAsMax = body.traeEffortHighAsMax ?? undefined
   if (body.traeThinkEffortPrompt !== undefined) updates.traeThinkEffortPrompt = body.traeThinkEffortPrompt ?? undefined
   if (body.accountSpread !== undefined) updates.accountSpread = body.accountSpread ?? undefined
@@ -690,6 +715,7 @@ export async function handleUpsertProvider(c: Context<AppEnv>) {
   if (body.traeRemoteReasoningEffort !== undefined) updates.traeRemoteReasoningEffort = normalizeTraeRemoteEffort(body.traeRemoteReasoningEffort) ?? undefined
   if (body.traeRemoteMaxMode !== undefined) updates.traeRemoteMaxMode = body.traeRemoteMaxMode ?? undefined
   if (body.traeSoloFunction !== undefined) updates.traeSoloFunction = normalizeTraeSoloFunction(body.traeSoloFunction) ?? undefined
+  if (body.traeModelFunctions !== undefined) updates.traeModelFunctions = normalizeTraeModelFunctions(body.traeModelFunctions)
   if (body.traeEffortHighAsMax !== undefined) updates.traeEffortHighAsMax = body.traeEffortHighAsMax ?? undefined
   if (body.traeThinkEffortPrompt !== undefined) updates.traeThinkEffortPrompt = body.traeThinkEffortPrompt ?? undefined
   if (body.accountSpread !== undefined) updates.accountSpread = body.accountSpread ?? undefined

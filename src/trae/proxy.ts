@@ -13,7 +13,7 @@
 import type { Env, Provider } from '../types'
 import { withSSEKeepAlive } from '../opencode'
 import { getPerfSettings } from '../perf'
-import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_RAW_MAX_HISTORY_CHARS, TRAE_RAW_MAX_MESSAGES, TRAE_RAW_MAX_TOOL_SCHEMA_CHARS, TRAE_REMOTE_AGENT_PROBE_MS, TRAE_REMOTE_FIRST_EVENT_TIMEOUT_MS, TRAE_STATIC_MODEL_IDS, TRAE_STREAM_IDLE_TIMEOUT_MS, TRAE_WORK_CONSTANTS, isWorkModel, normalizeTraeModelName, resolveSoloFunction } from './constants'
+import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_RAW_MAX_HISTORY_CHARS, TRAE_RAW_MAX_MESSAGES, TRAE_RAW_MAX_TOOL_SCHEMA_CHARS, TRAE_REMOTE_AGENT_PROBE_MS, TRAE_REMOTE_FIRST_EVENT_TIMEOUT_MS, TRAE_STATIC_MODEL_IDS, TRAE_STREAM_IDLE_TIMEOUT_MS, TRAE_WORK_CONSTANTS, isWorkModel, normalizeTraeModelName, resolveSoloFunctionForModel } from './constants'
 import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeQuotaError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
 import { isRemoteOnlyModel, RemoteQueryTooLargeError, TRAE_REMOTE_QUERY_MAX_CHARS, type HistoryBudget } from './payload'
 import { aggregateSoloSse, aggregateWorkSse, soloStreamToOpenAIStream, workStreamToOpenAIStream } from './sse'
@@ -1244,11 +1244,18 @@ export async function proxyTraeChatRequest(
   }
   body['model'] = configName // setModelInBody：替换为 config_name
 
-  // 函数作用域（`solo_work_lite` / `chat_v3` / `solo_agent`）：
-  // 未配置 = 默认值 = 改动前行为（请求体 `function` 与请求头都不变）。
-  // 这是「降智」的首要嫌疑：三个作用域的模型目录与上游配置互不通用，走错作用域会表现为
-  // 「同一个模型，反代比客户端笨、思考还更长」。见 constants.ts 的 TRAE_SOLO_FUNCTIONS。
-  const soloFunction = resolveSoloFunction(provider.traeSoloFunction)
+  // 函数作用域（`solo_work_remote` / `solo_work_lite` / `solo_agent_remote` / `chat_v3` /
+  // `solo_coder`）：**模型级覆盖 > 提供商默认 > 内置默认**。
+  //
+  // 为什么必须是模型级：各作用域的模型目录互不包含（`glm-5.3` 只在 `solo_work_remote`、
+  // `Doubao-Seed-Code` 只在 `solo_agent_remote`、`kimi-k2.8-preview` 只在 `chat_v3`）。
+  // 只按提供商选一个，必然有一批模型 4001。这是「降智」问题的核心：走错作用域会让同一个
+  // 模型绑到不同的上游后端。见 constants.ts 的 TRAE_CHAT_FUNCTIONS。
+  const soloFunction = resolveSoloFunctionForModel(
+    configName,
+    provider.traeModelFunctions,
+    provider.traeSoloFunction
+  )
 
   // 思考强度映射口径：默认 `high` 顶到上游最强档（既有行为）；`traeEffortHighAsMax === false`
   // 时改为对齐上游口径（`medium`/`high` → 中间档 `high`），把最强档留给 xhigh/max/ultra。

@@ -153,60 +153,108 @@ export function isWorkModel(model: string): boolean {
   return m.includes('work') || m.includes('agent') || model.includes('Flash-Official') || model.toLowerCase().endsWith('-official')
 }
 
-// ===== SOLO/IDE 函数作用域（function / X-Ide-Function） =====
+// ===== SOLO/IDE 函数作用域（请求体 function） =====
 
 /**
- * `llm_utils_chat` 的 `function` 取值（同时进请求体与 `X-Ide-Function` / `X-App-Function` 头）。
+ * `llm_utils_chat` **真正接受 chat** 的 function 集合（按优先级排序）。
  *
- * ## 为什么这是个「智商」问题，不是风格问题
+ * ## 这份名单怎么来的
  *
- * TRAE 的模型目录与上游配置**按 function 隔离**：同一 `config_name` 在不同 function 下
- * 可能绑到不同的上游配置（甚至同名模型只在某一个 function 的目录里存在）。三条作用域对应
- * 官方客户端的三个入口：
+ * 对齐 `dsh-connect-trae` 的 `TRAE_CHANNEL_PRIORITY.cn`（实测 2026-10-01/10-02）：
+ * `solo_work_remote` → `solo_work_lite` → `solo_agent_remote` → `chat_v3` → `solo_coder`。
  *
- * | function | 客户端入口 | 备注 |
- * |---|---|---|
- * | `solo_work_lite` | TraeWork Lite 兼容适配器 | **本仓库历史默认**；源侧称其为 legacy adapter |
- * | `chat_v3` | TraeCode IDE 主聊天 | 通用池，排队较重 |
- * | `solo_agent` | TraeCode SOLO Agent | SOLO 原生目录（`solo_agent` ⊇ `solo_agent_remote`） |
+ * ## 为什么**不**包含 `solo_agent`
  *
- * 源侧 `trae_client.py` 的注释写得很直白：`llm_utils_chat` 是 legacy Work Lite adapter，
- * 它不暴露 native model function / provider binding。反代长期只走这一条，于是「同一个模型
- * 名，反代比客户端笨、思考还更长」——这是**换错了作用域**的典型症状，不是模型被降智。
+ * 这是最容易踩错的一条：`get_detail_param(function=solo_agent)` 会返回 43 条目录，
+ * 看着像"最全"，但它**不是 chat 路由**。实测把 `gpt-5.4` / `gpt-5.6-sol` /
+ * `gpt-6-astra` / `glm-5.2` / `kimi-k2.7-code` 用 `function: "solo_agent"` 发出去，
+ * 全部返回 `event:error {"code":4011}`；同样的 body 换 `solo_work_remote` 立刻正常。
  *
- * ## 默认值为什么不变
+ * 把 `solo_agent` 放进下拉框 = 给用户一个「选了就全挂」的选项。`solo_agent_remote`
+ * 才是这个 roster 里 chat 可调的那一半（它独有 `minimax-m3` / `gemini-3.1-pro` 等）。
  *
- * 改默认值会让所有既有部署的请求体/请求头同时变化，而作用域切换对**不同账号**的收益不一致
- *（有的账号在 `chat_v3` 里没有该模型，会 4001）。所以这里是纯 opt-in：未配置 = 一个字节都不变。
+ * ## 为什么这是「降智」问题的核心
+ *
+ * 模型目录与上游配置**按 function 隔离**：同一个 `config_name` 在不同 function 下可能
+ * 绑到不同的上游后端。本仓库历史默认走 `solo_work_lite`（TraeWork Lite 兼容适配器），
+ * 而 Trae 客户端主聊天走 `solo_work_remote`。走错作用域的表现正是
+ * 「同一个模型，反代比客户端笨、思考还更长」。
  */
-export const TRAE_SOLO_FUNCTIONS = ['solo_work_lite', 'chat_v3', 'solo_agent'] as const
-export type TraeSoloFunction = (typeof TRAE_SOLO_FUNCTIONS)[number]
+export const TRAE_CHAT_FUNCTIONS = [
+  'solo_work_remote',
+  'solo_work_lite',
+  'solo_agent_remote',
+  'chat_v3',
+  'solo_coder',
+] as const
+export type TraeChatFunction = (typeof TRAE_CHAT_FUNCTIONS)[number]
 
-/** 默认作用域（= 改动前的硬编码值，保证未配置时逐字节等价）。 */
-export const TRAE_DEFAULT_SOLO_FUNCTION: TraeSoloFunction = 'solo_work_lite'
+/**
+ * 默认作用域 = `solo_work_lite`（**改动前的硬编码值**）。
+ *
+ * 为什么保留这个"较差"的默认：改默认值会让所有既有部署的请求体同时变化，而作用域切换
+ * 对不同账号的收益不一致（有的账号在 `solo_work_remote` 里没有该模型，会 4001）。
+ * 正确做法是显式配置——面板下拉，或按模型覆盖（见 `traeModelFunctions`）。
+ */
+export const TRAE_DEFAULT_SOLO_FUNCTION: TraeChatFunction = 'solo_work_lite'
 
 /** 归一化 function 取值：非法/空 → `undefined`（= 用默认值）。 */
-export function normalizeSoloFunction(value: unknown): TraeSoloFunction | undefined {
+export function normalizeSoloFunction(value: unknown): TraeChatFunction | undefined {
   const text = typeof value === 'string' ? value.trim().toLowerCase() : ''
-  return (TRAE_SOLO_FUNCTIONS as readonly string[]).includes(text)
-    ? (text as TraeSoloFunction)
+  return (TRAE_CHAT_FUNCTIONS as readonly string[]).includes(text)
+    ? (text as TraeChatFunction)
     : undefined
 }
 
-/**
- * 解析本次请求实际下发的 function。
- *
- * 只有 `solo_agent` / `chat_v3` 会改请求头；默认值走原路径（不带 `X-Ide-Function`），
- * 这样「未配置」与「显式选 solo_work_lite」在线上是同一条字节序列。
- */
-export function resolveSoloFunction(value: unknown): TraeSoloFunction {
+/** 解析本次请求实际下发的 function（未配置 → 默认值）。 */
+export function resolveSoloFunction(value: unknown): TraeChatFunction {
   return normalizeSoloFunction(value) ?? TRAE_DEFAULT_SOLO_FUNCTION
 }
 
-/** 该作用域是否需要补 `X-Ide-Function` / `X-App-Function` 头（默认作用域不补，保持原样）。 */
-export function soloFunctionNeedsHeader(fn: TraeSoloFunction): boolean {
-  return fn !== TRAE_DEFAULT_SOLO_FUNCTION
+/**
+ * 按模型挑 function：**模型级覆盖 > 提供商默认 > 内置默认**。
+ *
+ * 为什么必须有模型级：三个作用域的目录互不包含（`glm-5.3` 只在 `solo_work_remote`、
+ * `Doubao-Seed-Code` 只在 `solo_agent_remote`、`kimi-k2.8-preview` 只在 `chat_v3`）。
+ * 提供商级只能选一个，选完必然有一批模型 4001 —— 这是 `dsh-connect-trae` 给每个模型
+ * 单独记 `wireFunction` 的原因，这里照搬同一套语义。
+ *
+ * 匹配顺序与 `mapTraeModel` 一致：精确 → 大小写不敏感。**匹配不到就返回默认值**，
+ * 不猜（猜错会把请求发到不服务该模型的 function，换来一个 4001）。
+ */
+export function resolveSoloFunctionForModel(
+  model: string,
+  byModel?: Record<string, string> | null,
+  providerDefault?: unknown
+): TraeChatFunction {
+  const wanted = String(model ?? '').trim()
+  if (byModel && wanted !== '') {
+    const exact = normalizeSoloFunction(byModel[wanted])
+    if (exact) return exact
+    const lower = wanted.toLowerCase()
+    for (const key of Object.keys(byModel)) {
+      if (key.trim().toLowerCase() !== lower) continue
+      const hit = normalizeSoloFunction(byModel[key])
+      if (hit) return hit
+    }
+  }
+  return resolveSoloFunction(providerDefault)
 }
+
+/**
+ * 该 function 是否需要补 `X-Ide-Function` / `X-App-Function` 头。
+ *
+ * **恒为 false**：对齐 `dsh-connect-trae`——它的 `buildTraeHeaders` 全文没有任何
+ * `x-ide-function` / `x-app-function`（grep 零命中），只带 `x-app-id` / `x-uid` /
+ * `x-plugin-channel` / trace 系列。此前照 Trae2api-cn 加的那两个头是未验证的额外项，
+ * 与本插件口径不符，故不再下发。
+ *
+ * 保留这个函数而不是删掉调用点：调用点已有分支，未来若要恢复实验头只改这里一处。
+ */
+export function soloFunctionNeedsHeader(_fn: TraeChatFunction): boolean {
+  return false
+}
+
 
 /** 默认模型（实测可用） */
 export const TRAE_DEFAULT_MODEL = 'glm-5.2'

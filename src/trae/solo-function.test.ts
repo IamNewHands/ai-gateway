@@ -1,47 +1,86 @@
 /**
- * solo-function.test.ts — SOLO/IDE 函数作用域（#1）与 session_id（#3）。
+ * solo-function.test.ts — SOLO/IDE 函数作用域（按 `dsh-connect-trae` 口径）。
  *
- * 两条不变量：
- *  1. **未配置 = 零变化**：`function` 仍是 `solo_work_lite`，且不带
- *     `X-Ide-Function` / `X-App-Function`（这是「不动既有部署」的硬保证）；
- *  2. **配了就一致**：请求体 `function` 与两个请求头同值（客户端是成对发的）。
+ * 三条不变量：
+ *  1. **只收 chat 可调的 5 个 function**：`solo_agent` 必须被拒（它是 Remote-agent
+ *     roster，用它发 chat 一律 4011，实测见 constants.ts 注释）；
+ *  2. **未配置 = 零变化**：`function` 仍是 `solo_work_lite`；
+ *  3. **模型级覆盖 > 提供商默认 > 内置默认**，匹配不到就回落，不猜。
  */
 import { describe, expect, it } from 'vitest'
 import {
+  TRAE_CHAT_FUNCTIONS,
   TRAE_DEFAULT_SOLO_FUNCTION,
   normalizeSoloFunction,
   resolveSoloFunction,
+  resolveSoloFunctionForModel,
   soloFunctionNeedsHeader,
 } from './constants'
 import { prepareBody } from './payload'
-import { soloHeaders } from './upstream'
 
-const account = { uid: 'u1', accessToken: 'tok', machineId: 'm1', deviceId: 'd1' } as any
+describe('TRAE_CHAT_FUNCTIONS：名单与顺序', () => {
+  it('5 个 chat 可调 function，solo_work_remote 打头（= 优先级最高）', () => {
+    expect([...TRAE_CHAT_FUNCTIONS]).toEqual([
+      'solo_work_remote',
+      'solo_work_lite',
+      'solo_agent_remote',
+      'chat_v3',
+      'solo_coder',
+    ])
+  })
 
-describe('normalizeSoloFunction：只认三个已验证作用域', () => {
-  it('合法值原样返回（大小写/空格不敏感）', () => {
-    expect(normalizeSoloFunction('solo_work_lite')).toBe('solo_work_lite')
-    expect(normalizeSoloFunction('chat_v3')).toBe('chat_v3')
-    expect(normalizeSoloFunction(' solo_agent ')).toBe('solo_agent')
+  it('**solo_agent 不在名单里**：它不是 chat 路由', () => {
+    expect((TRAE_CHAT_FUNCTIONS as readonly string[]).includes('solo_agent')).toBe(false)
+    expect(normalizeSoloFunction('solo_agent')).toBeUndefined()
+  })
+})
+
+describe('normalizeSoloFunction：只认名单内的值', () => {
+  it('5 个合法值原样返回（大小写/空格不敏感）', () => {
+    for (const fn of TRAE_CHAT_FUNCTIONS) {
+      expect(normalizeSoloFunction(fn)).toBe(fn)
+      expect(normalizeSoloFunction(` ${fn.toUpperCase()} `)).toBe(fn)
+    }
   })
 
   it('非法/空值 → undefined（= 走默认作用域，不猜）', () => {
-    expect(normalizeSoloFunction('work')).toBeUndefined()
-    expect(normalizeSoloFunction('chat')).toBeUndefined()
-    expect(normalizeSoloFunction('')).toBeUndefined()
-    expect(normalizeSoloFunction(null)).toBeUndefined()
-    expect(normalizeSoloFunction(123)).toBeUndefined()
+    for (const bad of ['work', 'chat', 'solo_agent', 'builder_v3', '', null, 123]) {
+      expect(normalizeSoloFunction(bad)).toBeUndefined()
+    }
   })
 
   it('resolveSoloFunction 未配置时回落默认值', () => {
     expect(resolveSoloFunction(undefined)).toBe(TRAE_DEFAULT_SOLO_FUNCTION)
     expect(resolveSoloFunction('bogus')).toBe(TRAE_DEFAULT_SOLO_FUNCTION)
   })
+})
 
-  it('默认作用域不需要补请求头（保持改动前的字节序列）', () => {
-    expect(soloFunctionNeedsHeader('solo_work_lite')).toBe(false)
-    expect(soloFunctionNeedsHeader('chat_v3')).toBe(true)
-    expect(soloFunctionNeedsHeader('solo_agent')).toBe(true)
+describe('resolveSoloFunctionForModel：模型级覆盖', () => {
+  it('命中模型 → 用覆盖值（精确 + 大小写不敏感）', () => {
+    const map = { 'glm-5.3': 'solo_work_remote', 'Doubao-Seed-Code': 'solo_agent_remote' }
+    expect(resolveSoloFunctionForModel('glm-5.3', map, 'solo_work_lite')).toBe('solo_work_remote')
+    expect(resolveSoloFunctionForModel('GLM-5.3', map, 'solo_work_lite')).toBe('solo_work_remote')
+    expect(resolveSoloFunctionForModel('doubao-seed-code', map, 'solo_work_lite')).toBe('solo_agent_remote')
+  })
+
+  it('未命中 → 回落提供商默认', () => {
+    const map = { 'glm-5.3': 'solo_work_remote' }
+    expect(resolveSoloFunctionForModel('kimi-k3', map, 'chat_v3')).toBe('chat_v3')
+  })
+
+  it('没有覆盖表 / 覆盖表为空 → 提供商默认；提供商默认也非法 → 内置默认', () => {
+    expect(resolveSoloFunctionForModel('glm-5.2', undefined, 'solo_work_remote')).toBe('solo_work_remote')
+    expect(resolveSoloFunctionForModel('glm-5.2', {}, undefined)).toBe(TRAE_DEFAULT_SOLO_FUNCTION)
+    expect(resolveSoloFunctionForModel('glm-5.2', undefined, 'bogus')).toBe(TRAE_DEFAULT_SOLO_FUNCTION)
+  })
+
+  it('覆盖表里存了非法 function → 当作未命中，回落（不把脏值发出去）', () => {
+    const map = { 'glm-5.3': 'solo_agent' }
+    expect(resolveSoloFunctionForModel('glm-5.3', map, 'solo_work_remote')).toBe('solo_work_remote')
+  })
+
+  it('空模型名不匹配任何键', () => {
+    expect(resolveSoloFunctionForModel('', { '': 'chat_v3' }, 'solo_work_remote')).toBe('solo_work_remote')
   })
 })
 
@@ -49,13 +88,13 @@ describe('prepareBody：function 作用域', () => {
   const base = { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }] }
 
   it('未传 soloFunction → 仍是 solo_work_lite（历史行为）', () => {
-    const parsed = JSON.parse(prepareBody(JSON.stringify(base)))
-    expect(parsed.function).toBe('solo_work_lite')
+    expect(JSON.parse(prepareBody(JSON.stringify(base))).function).toBe('solo_work_lite')
   })
 
   it('传了作用域 → 请求体 function 跟着变', () => {
-    expect(JSON.parse(prepareBody(JSON.stringify(base), { soloFunction: 'chat_v3' })).function).toBe('chat_v3')
-    expect(JSON.parse(prepareBody(JSON.stringify(base), { soloFunction: 'solo_agent' })).function).toBe('solo_agent')
+    for (const fn of TRAE_CHAT_FUNCTIONS) {
+      expect(JSON.parse(prepareBody(JSON.stringify(base), { soloFunction: fn })).function).toBe(fn)
+    }
   })
 })
 
@@ -94,28 +133,10 @@ describe('prepareBody：session_id / request_id / model_name', () => {
   })
 })
 
-describe('soloHeaders：函数作用域头', () => {
-  it('默认作用域不补 X-Ide-Function / X-App-Function', () => {
-    const h = soloHeaders(account, true)
-    expect(h['X-Ide-Function']).toBeUndefined()
-    expect(h['X-App-Function']).toBeUndefined()
-    // 不传 opts 与显式传默认值必须等价
-    const h2 = soloHeaders(account, true, { soloFunction: 'solo_work_lite' })
-    expect(h2['X-Ide-Function']).toBeUndefined()
-  })
-
-  it('非默认作用域 → 两个头同值（与请求体 function 一致）', () => {
-    for (const fn of ['chat_v3', 'solo_agent']) {
-      const h = soloHeaders(account, true, { soloFunction: fn })
-      expect(h['X-Ide-Function']).toBe(fn)
-      expect(h['X-App-Function']).toBe(fn)
+describe('请求头：对齐 dsh-connect-trae（不发 X-Ide-Function / X-App-Function）', () => {
+  it('soloFunctionNeedsHeader 恒为 false（插件全文没有这两个头）', () => {
+    for (const fn of TRAE_CHAT_FUNCTIONS) {
+      expect(soloFunctionNeedsHeader(fn)).toBe(false)
     }
-  })
-
-  it('原有头不受影响（不回归）', () => {
-    const h = soloHeaders(account, true, { soloFunction: 'chat_v3' })
-    expect(h['X-App-Id']).toBeDefined()
-    expect(h.Authorization).toBe('Cloud-IDE-JWT tok')
-    expect(h.Accept).toBe('text/event-stream')
   })
 })

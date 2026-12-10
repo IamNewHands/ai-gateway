@@ -238,8 +238,8 @@ describe('applyReasoningEffort：写进 custom_model', () => {
   })
 })
 
-describe('normalizeEffortLevel：highAsMax=false 时 high 只到中间档', () => {
-  it('high → high（不再顶到 extra_high），medium 仍 → high', () => {
+describe('normalizeEffortLevel：highAsMax=false 时对齐 dsh-connect-trae 口径', () => {
+  it('high → high（中间档），这是插件里 deepseek-v4.1-flash 不过度思考的原因', () => {
     expect(normalizeEffortLevel('high', { highAsMax: false })).toBe('high')
     expect(normalizeEffortLevel('medium', { highAsMax: false })).toBe('high')
     expect(normalizeEffortLevel('low', { highAsMax: false })).toBe('light')
@@ -269,6 +269,21 @@ describe('normalizeEffortLevel：highAsMax=false 时 high 只到中间档', () =
     expect(level).toBe('high')
     const [, level2] = applyReasoningEffort({ reasoning_effort_config: config }, { reasoning_effort: 'max' }, { highAsMax: false })
     expect(level2).toBe('extra_high')
+  })
+
+  /**
+   * 插件口径的核心保护：`medium` / `high` 都落到上游 `high`，**由模型声明决定实际落点**。
+   * 声明里没有 `high` 时向下钳制，绝不把一个上游没声明的档位发出去。
+   */
+  it('插件口径下 medium/high 塌到同一档，但仍受模型声明钳制（不越级）', () => {
+    const onlyLightHigh = { support_thinking: true, options: ['light', 'high'] }
+    const [m1, l1] = applyReasoningEffort({ reasoning_effort_config: onlyLightHigh }, { reasoning_effort: 'high' }, { highAsMax: false })
+    expect(l1).toBe('high')
+    expect(m1!['reasoning_effort']).toBe('high')
+    // 只声明 light 的模型：high 请求被钳到 light
+    const onlyLight = { support_thinking: true, options: ['light'] }
+    const [, l2] = applyReasoningEffort({ reasoning_effort_config: onlyLight }, { reasoning_effort: 'high' }, { highAsMax: false })
+    expect(l2).toBe('light')
   })
 })
 

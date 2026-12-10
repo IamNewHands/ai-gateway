@@ -2,7 +2,7 @@
  * upstream.ts — SOLO 上游 HTTP 客户端（移植自 traework2api/internal/upstream/client.go + headers.go）。
  * llm_utils_chat / get_detail_param / ExchangeToken / checkin_credits / ide_user_ent_usage + 错误分类。
  */
-import { TRAE_CHAT_CONNECT_TIMEOUT_MS, TRAE_CONSTANTS, TRAE_SOLO_FUNCTIONS, TRAE_UA, TRAE_WORK_CONSTANTS, TRAE_WORK_UA, resolveSoloFunction, soloFunctionNeedsHeader } from './constants'
+import { TRAE_CHAT_CONNECT_TIMEOUT_MS, TRAE_CHAT_FUNCTIONS, TRAE_CONSTANTS, TRAE_UA, TRAE_WORK_CONSTANTS, TRAE_WORK_UA, resolveSoloFunction, soloFunctionNeedsHeader } from './constants'
 import { prepareBody } from './payload'
 import type { TraeAccount, TraeCreditsSnapshot, TraeEntPackInfo, TraeEntUsageDetails, TraeErrKind, TraeModelInfo } from './types'
 
@@ -536,18 +536,25 @@ export async function fetchTraeModels(
  *
  * ## 为什么值得多打几次上游
  *
- * 三个作用域的目录互不包含（实测：`kimi-k3` 只在 SOLO 系、doubao 系只在 `solo_work_lite`、
- * `chat_v3` 独占几个 ai-region 模型）。只读一个作用域时，面板上「模型列表」会缺掉另外两个
- * 作用域的独占模型 —— 用户看到的是「客户端明明有这个模型，网关列表里没有」。
+ * 作用域的目录互不包含（`glm-5.3` 只在 `solo_work_remote`、`Doubao-Seed-Code` 只在
+ * `solo_agent_remote`、`kimi-k2.8-preview` 只在 `chat_v3`）。只读一个作用域时，面板上
+ * 「模型列表」会缺掉其它作用域的独占模型 —— 用户看到的是
+ * 「客户端明明有这个模型，网关列表里没有」。
+ *
+ * ## 为什么顺序就是优先级
+ *
+ * 合并时**保留先到的条目**，而默认遍历顺序是 `TRAE_CHAT_FUNCTIONS`（`solo_work_remote`
+ * 打头）。这与 `dsh-connect-trae` 的 `TRAE_CHANNEL_PRIORITY` 同口径：一个 config 被多个
+ * function 列出时，归**排在前面的那个** function 所有，后续调用也用它。
  *
  * ## 失败语义
  *
- * 单个作用域失败**不让整体失败**：只要有一个作用域返回了非空目录就返回它（把「能拉的都拉到」
- * 排在「全有或全无」前面）。全部失败才抛错，让 admin 侧按既有逻辑负缓存/回退静态表。
+ * 单个作用域失败**不让整体失败**：只要有一个作用域返回了非空目录就返回它。全部失败才抛错，
+ * 让 admin 侧按既有逻辑负缓存/回退静态表。
  */
 export async function fetchTraeModelsForFunctions(
   account: TraeAccount,
-  functions: readonly string[] = TRAE_SOLO_FUNCTIONS
+  functions: readonly string[] = TRAE_CHAT_FUNCTIONS
 ): Promise<TraeModelInfo[]> {
   const merged = new Map<string, TraeModelInfo>()
   let lastErr: Error | null = null

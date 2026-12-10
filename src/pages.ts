@@ -1087,16 +1087,22 @@ if ($waitForHuman) {
                           <option value="remote"${p.traeUpstreamEndpoint==='remote'?' selected':''}>Remote（chat_sessions + events，支持思考强度）</option>
                         </select>
                       </div>
-                      <div class="fg"><label>SOLO/IDE 函数作用域（请求体 function + X-Ide-Function 头）</label>
+                      <div class="fg"><label>SOLO/IDE 函数作用域（请求体 function）</label>
                         <select id="trae-fn-${escapePageHtml(p.id)}">
-                          <option value="solo_work_lite"${(p.traeSoloFunction||'solo_work_lite')==='solo_work_lite'?' selected':''}>solo_work_lite（默认，TraeWork Lite 适配器）</option>
-                          <option value="chat_v3"${p.traeSoloFunction==='chat_v3'?' selected':''}>chat_v3（TraeCode IDE 主聊天）</option>
-                          <option value="solo_agent"${p.traeSoloFunction==='solo_agent'?' selected':''}>solo_agent（TraeCode SOLO Agent）</option>
+                          <option value="solo_work_remote"${p.traeSoloFunction==='solo_work_remote'?' selected':''}>solo_work_remote（Trae 客户端主聊天，推荐）</option>
+                          <option value="solo_work_lite"${(p.traeSoloFunction||'solo_work_lite')==='solo_work_lite'?' selected':''}>solo_work_lite（默认，历史行为 / Lite 适配器）</option>
+                          <option value="solo_agent_remote"${p.traeSoloFunction==='solo_agent_remote'?' selected':''}>solo_agent_remote（Remote Agent 的 chat 半边）</option>
+                          <option value="chat_v3"${p.traeSoloFunction==='chat_v3'?' selected':''}>chat_v3（IDE 通用池，排队较重）</option>
+                          <option value="solo_coder"${p.traeSoloFunction==='solo_coder'?' selected':''}>solo_coder（代码模型池）</option>
                         </select>
-                        <span class="form-helper">三个作用域的模型目录与上游配置<b>互不通用</b>：同一个模型名在不同作用域可能绑到不同的上游配置。反代历史默认走 <code>solo_work_lite</code>（源侧称其为 legacy Work Lite 适配器），而客户端 IDE 主聊天走 <code>chat_v3</code>、SOLO 走 <code>solo_agent</code> —— 若出现「同一个模型，反代比客户端笨、思考还更长」，先把这里切到客户端对应的作用域再测。切换后 <b>请重新「拉取模型」</b>：列表按作用域返回，作用域错了会出现「列表里有、调用 4001」。</span>
+                        <span class="form-helper">作用域的模型目录与上游配置<b>互不通用</b>：同一个模型名在不同作用域可能绑到不同的上游后端。历史默认 <code>solo_work_lite</code>（Lite 适配器），而 Trae 客户端主聊天走 <code>solo_work_remote</code> —— 若出现「同一个模型，反代比客户端笨、思考还更长」，<b>先切到 <code>solo_work_remote</code></b>。切换后请重新「拉取模型」：列表按作用域返回，选错会出现「列表里有、调用 4001」。<br><b>不含 <code>solo_agent</code></b>：它是 Remote-agent roster，用它发 chat 一律 4011。</span>
+                      </div>
+                      <div class="fg"><label>按模型覆盖作用域（可选，每行「模型名=function」）</label>
+                        <textarea id="trae-mfn-${escapePageHtml(p.id)}" rows="3" placeholder="glm-5.3=solo_work_remote&#10;Doubao-Seed-Code=solo_agent_remote&#10;kimi-k2.8-preview=chat_v3">${escapePageHtml(Object.entries(p.traeModelFunctions||{}).map(([k,v])=>k+'='+v).join('\n'))}</textarea>
+                        <span class="form-helper">各作用域的模型目录<b>互不包含</b>（<code>glm-5.3</code> 只在 <code>solo_work_remote</code>、<code>Doubao-Seed-Code</code> 只在 <code>solo_agent_remote</code>、<code>kimi-k2.8-preview</code> 只在 <code>chat_v3</code>）。上面只能选一个，选完必然有一批模型 4001 —— 这里给个别模型单独指定，未列出的走上面的默认值。匹配不到模型名就回落默认值，不猜。</span>
                       </div>
                       <label class="switch-label"><span>客户端 high 顶到最强档（关掉 = high 只到中间档，思考更短）</span><span class="tg"><input type="checkbox" id="trae-hm-${escapePageHtml(p.id)}" ${p.traeEffortHighAsMax!==false?'checked':''}><span class="sl"></span></span></label>
-                      <label class="switch-label"><span>SOLO 思考强度提示词注入（原生字段在 SOLO 不生效时的兜底）</span><span class="tg"><input type="checkbox" id="trae-tep-${escapePageHtml(p.id)}" ${p.traeThinkEffortPrompt?'checked':''}><span class="sl"></span></span></label>
+                      <label class="switch-label"><span>SOLO 思考强度提示词注入（实验项；插件没有此能力，与插件对齐时保持关闭）</span><span class="tg"><input type="checkbox" id="trae-tep-${escapePageHtml(p.id)}" ${p.traeThinkEffortPrompt?'checked':''}><span class="sl"></span></span></label>
                       <div class="fg"><label>Remote 档位</label>
                         <select id="trae-ra-${escapePageHtml(p.id)}">
                           <option value="agent"${(p.traeRemoteAgentType||'agent')==='agent'?' selected':''}>Agent（solo_agent_remote，1M 上下文）</option>
@@ -5155,6 +5161,19 @@ async function save(id) {
   // SOLO/IDE 函数作用域 + 档位口径 + 提示词注入：区块未渲染（非 trae 提供商）时 undefined
   const traeFnEl = document.getElementById('trae-fn-' + id)
   const traeSoloFunction = traeFnEl ? traeFnEl.value : undefined
+  // 按模型覆盖作用域：逐行「模型名=function」，非法行忽略（后端还会再校验一次）
+  const traeMfnEl = document.getElementById('trae-mfn-' + id)
+  const traeModelFunctions = traeMfnEl ? (function () {
+    const out = {}
+    for (const line of String(traeMfnEl.value || '').split('\\n')) {
+      const at = line.indexOf('=')
+      if (at <= 0) continue
+      const model = line.slice(0, at).trim()
+      const fn = line.slice(at + 1).trim()
+      if (model && fn) out[model] = fn
+    }
+    return Object.keys(out).length > 0 ? out : null
+  })() : undefined
   const traeHmEl = document.getElementById('trae-hm-' + id)
   const traeEffortHighAsMax = traeHmEl ? traeHmEl.checked === true : undefined
   const traeTepEl = document.getElementById('trae-tep-' + id)
@@ -5201,7 +5220,7 @@ async function save(id) {
       return fetch('/admin/api/providers/' + encodeURIComponent(id), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: nm, baseUrl: url, apiType, authType, oauth: authType === 'oauth-device' ? oauth : undefined, apiKeys: keys, models, enabled, toolBridge: (document.getElementById('atb-' + id)||{}).checked === true, allowUnlistedModels: (document.getElementById('aum-' + id)||{}).checked === true, reasoningEffort: ((document.getElementById('re-' + id)||{}).value || null), deepseekThinkingOff, thinkingInject, cachePrefixInject, cooldown: collectCooldown(id), type: providerType, kukuThinkMode, visionBridge: vb, geminiBaseUrl: ((document.getElementById('gbu-' + id)||{}).value || '').trim() || null, traeEnableRemoteBudget, traeRemoteOnlyModels, traeMaxMessages, traeMaxHistoryChars, traeMaxToolSchemaChars, traeUpstreamEndpoint, traeRemoteAgentType, traeRemoteReasoningEffort, traeRemoteMaxMode, traeSoloFunction, traeEffortHighAsMax, traeThinkEffortPrompt, accountSpread: (document.getElementById('m365-spread-' + id)||{}).checked === true, promptMode, promptText, upstreamUserAgent, upstreamHeaders })
+        body: JSON.stringify({ name: nm, baseUrl: url, apiType, authType, oauth: authType === 'oauth-device' ? oauth : undefined, apiKeys: keys, models, enabled, toolBridge: (document.getElementById('atb-' + id)||{}).checked === true, allowUnlistedModels: (document.getElementById('aum-' + id)||{}).checked === true, reasoningEffort: ((document.getElementById('re-' + id)||{}).value || null), deepseekThinkingOff, thinkingInject, cachePrefixInject, cooldown: collectCooldown(id), type: providerType, kukuThinkMode, visionBridge: vb, geminiBaseUrl: ((document.getElementById('gbu-' + id)||{}).value || '').trim() || null, traeEnableRemoteBudget, traeRemoteOnlyModels, traeMaxMessages, traeMaxHistoryChars, traeMaxToolSchemaChars, traeUpstreamEndpoint, traeRemoteAgentType, traeRemoteReasoningEffort, traeRemoteMaxMode, traeSoloFunction, traeModelFunctions, traeEffortHighAsMax, traeThinkEffortPrompt, accountSpread: (document.getElementById('m365-spread-' + id)||{}).checked === true, promptMode, promptText, upstreamUserAgent, upstreamHeaders })
       })
     })
     const d = await r.json()

@@ -266,22 +266,34 @@ export interface Provider {
    */
   traeUpstreamEndpoint?: 'solo' | 'remote'
   /**
-   * TRAE **SOLO/IDE 函数作用域**（请求体 `function` + `X-Ide-Function`/`X-App-Function` 头）。
+   * TRAE **SOLO/IDE 函数作用域**（请求体 `function`）。
    *
    * 为什么这是「降智」的首要嫌疑：TRAE 的模型目录与上游配置**按 function 隔离**。反代此前把
-   * `function` 写死成 `solo_work_lite`（TraeWork Lite 兼容适配器），而客户端 IDE 主聊天走
-   * `chat_v3`、SOLO 走 `solo_agent`。同一模型名在三个作用域里可能绑到不同的上游配置，
-   * 表现就是「同一个模型，反代比客户端笨、思考还更长」。
+   * `function` 写死成 `solo_work_lite`（TraeWork Lite 兼容适配器），而 Trae 客户端主聊天走
+   * `solo_work_remote`。同一模型名在不同作用域里可能绑到不同的上游后端，表现就是
+   * 「同一个模型，反代比客户端笨、思考还更长」。
    *
-   * **未配置 = 零变化**：`function` 仍是 `solo_work_lite`，且不下发那两个请求头。
+   * 可选值对齐 `dsh-connect-trae` 的 `TRAE_CHANNEL_PRIORITY`：
+   * `solo_work_remote` / `solo_work_lite` / `solo_agent_remote` / `chat_v3` / `solo_coder`。
+   * **不含 `solo_agent`** —— 它是 Remote-agent roster，用它发 chat 一律 4011。
+   *
+   * **未配置 = 零变化**：`function` 仍是 `solo_work_lite`。
    */
-  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent'
+  traeSoloFunction?: TraeChatFunction
+  /**
+   * **按模型**覆盖函数作用域（`模型名 → function`）。
+   *
+   * 为什么需要：作用域的模型目录互不包含（`glm-5.3` 只在 `solo_work_remote`、
+   * `Doubao-Seed-Code` 只在 `solo_agent_remote`、`kimi-k2.8-preview` 只在 `chat_v3`）。
+   * 提供商级只能选一个，选完必然有一批模型 4001 —— `dsh-connect-trae` 给每个模型单独记
+   * `wireFunction`，这里落成同一张表。匹配不到时回落到 `traeSoloFunction`。
+   */
+  traeModelFunctions?: Record<string, TraeChatFunction>
   /**
    * 客户端 `high` 档是否顶到上游最强档 `extra_high`（默认 `true` = 现有行为）。
    *
-   * 上游只有 `light`/`high`/`extra_high`。默认把客户端的 low/medium/high 一一映射到三档，
-   * 于是「选 high = 最强档 = 思考时间最长」。置 `false` 改为对齐上游口径：
-   * `medium`/`high` → `high`（中间档），最强档只留给 `xhigh`/`max`/`ultra`。
+   * 置 `false` 改为 `dsh-connect-trae` 口径：`high` → 上游 `high`（中间档）。
+   * 这是「同一个 deepseek-v4.1-flash，插件里不过度思考、旧网关里思考超长」的直接原因。
    */
   traeEffortHighAsMax?: boolean
   /**
@@ -290,6 +302,9 @@ export interface Provider {
    * `reasoning_effort` 只在 Remote 生效；SOLO/IDE 没有承载档位的字段，只能靠提示词表达。
    * 开启后按模型族注入固定前缀（GLM 短标签 / DeepSeek-V4-Pro Absolute 长串 / Kimi 低思考约束），
    * 未命中的模型静默跳过。见 `src/trae/think-effort.ts`。
+   *
+   * ⚠️ `dsh-connect-trae` **没有**这个能力（它只发原生字段）。这是本仓库的实验项，
+   * 默认关闭；与插件对齐时不要打开。
    */
   traeThinkEffortPrompt?: boolean
   /**
@@ -356,7 +371,23 @@ export interface Provider {
 }
 
 /**
- * Vision Bridge（图片转写桥）配置。
+ * TRAE `llm_utils_chat` 的 chat function 作用域。
+ *
+ * 与 `src/trae/constants.ts` 的 `TRAE_CHAT_FUNCTIONS` **必须保持一致**（那里有运行时校验
+ * 与详细注释）。在 `types.ts` 里重复声明而不是 import，是为了避免 `types.ts` 反向依赖
+ * `trae/constants.ts`（后者 import 了 model-context-catalog，链条太长）。
+ *
+ * **不含 `solo_agent`**：它是 Remote-agent roster，用它发 chat 一律 4011。
+ */
+export type TraeChatFunction =
+  | 'solo_work_remote'
+  | 'solo_work_lite'
+  | 'solo_agent_remote'
+  | 'chat_v3'
+  | 'solo_coder'
+
+/**
+ * 视觉桥（Vision Bridge）配置。
  * - 独立桥模式（type === 'vision-bridge'）：primary 必填，客户端请求该桥的任何模型
  *   都会改写 model 后转发到 primary 引用。
  * - 提供商级共享识图模式（type 不填）：primary 留空，请求仍转发到本提供商当前模型，
@@ -647,7 +678,9 @@ export interface CreateProviderRequest {
   traeRemoteReasoningEffort?: string
   traeRemoteMaxMode?: boolean
   /** TRAE SOLO/IDE 函数作用域（见 Provider.traeSoloFunction；null/空 = 默认 solo_work_lite） */
-  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent' | null
+  traeSoloFunction?: TraeChatFunction | null
+  /** 按模型的 function 覆盖表（见 Provider.traeModelFunctions；null 清除） */
+  traeModelFunctions?: Record<string, TraeChatFunction> | null
   /** 客户端 high 是否顶到最强档（见 Provider.traeEffortHighAsMax；传 null 恢复默认 true） */
   traeEffortHighAsMax?: boolean | null
   /** SOLO/IDE 思考强度提示词注入开关（见 Provider.traeThinkEffortPrompt） */
@@ -699,7 +732,9 @@ export interface UpdateProviderRequest {
   traeRemoteReasoningEffort?: string | null
   traeRemoteMaxMode?: boolean | null
   /** TRAE SOLO/IDE 函数作用域（传 null/'solo_work_lite' 恢复默认路径） */
-  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent' | null
+  traeSoloFunction?: TraeChatFunction | null
+  /** 按模型的 function 覆盖表（传 null 清除） */
+  traeModelFunctions?: Record<string, TraeChatFunction> | null
   /** 客户端 high 是否顶到最强档（传 null 恢复默认 true） */
   traeEffortHighAsMax?: boolean | null
   /** SOLO/IDE 思考强度提示词注入开关（传 null 关闭） */
@@ -759,7 +794,9 @@ export interface UpsertProviderRequest {
   traeRemoteReasoningEffort?: string
   traeRemoteMaxMode?: boolean
   /** TRAE SOLO/IDE 函数作用域（缺省 = solo_work_lite） */
-  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent'
+  traeSoloFunction?: TraeChatFunction
+  /** 按模型的 function 覆盖表（缺省 = 全部走 traeSoloFunction） */
+  traeModelFunctions?: Record<string, TraeChatFunction>
   /** 客户端 high 是否顶到最强档（缺省 = true，既有行为） */
   traeEffortHighAsMax?: boolean
   /** SOLO/IDE 思考强度提示词注入开关（缺省 = false） */

@@ -108,20 +108,75 @@ const EFFORT_ALIASES_HIGH_IS_MID: Record<string, TraeEffortLevel> = {
 }
 
 /**
+ * `dsh-connect-trae` 口径的档位表（`WIRE_EFFORT_MAP`，index.js:511-517）。
+ *
+ * ```js
+ * low: "light", medium: "medium", high: "high", xhigh: "extra_high", max: "max"
+ * ```
+ *
+ * ## 与上面两张表的区别（这是「照插件调整」的核心）
+ *
+ * 插件把 DSH 的 `high` 发成上游 **`high`（中间档）**，而不是 `extra_high`（最强档）。
+ * 这就是为什么同一个 `deepseek-v4.1-flash`：
+ *  - 在插件里 —— 默认档 `high` → 上游 `high`，**不过度思考**，速度正常；
+ *  - 在旧网关里 —— `high` → `extra_high`，**思考时间非常长**。
+ *
+ * 同一份模型、同一条上游通道，差的就是这一格映射。
+ *
+ * ## 两个刻意的取舍
+ *
+ * 1. **`medium` 透传成 `medium`**（插件原样）：上游实测的档位选项里出现过
+ *    `["light","high"]` / `["high","extra_high"]` / 三档全有 / 缺省，**没有** `medium`。
+ *    所以 `medium` 会被 `clampEffortLevel` 向下钳到该模型真正支持的档位，
+ *    绝不会把一个上游没声明的值发出去。这与插件"只发模型声明过的档位"语义一致
+ *    （插件更严格：直接删字段；这里靠钳制达成同一效果）。
+ * 2. **`max` 也透传**：上游今天还没发布 `max`，但一旦发布，插件口径能直接用上，
+ *    而旧表会把 `max` 折成 `extra_high`（用户选 Max 得到的是次强档）。
+ *    同样由钳制兜底：上游没声明就降档。
+ */
+const EFFORT_ALIASES_PLUGIN: Record<string, TraeEffortLevel> = {
+  // 最弱档：上游没有「关掉思考」，最低档就是等价物。
+  none: 'light',
+  minimal: 'light',
+  min: 'light',
+  low: 'light',
+  light: 'light',
+  // 中间档：**透传**，交给 clamp 按模型声明决定实际落点。
+  medium: 'high',
+  mid: 'high',
+  normal: 'high',
+  high: 'high',
+  // 最强档
+  xhigh: 'extra_high',
+  'x-high': 'extra_high',
+  extra_high: 'extra_high',
+  'extra-high': 'extra_high',
+  very_high: 'extra_high',
+  max: 'extra_high',
+  maximum: 'extra_high',
+  ultra: 'extra_high',
+}
+
+/**
  * 档位映射选项。
  *
  * `highAsMax`（默认 `true`）= 客户端 `high` 顶到上游 `extra_high`（既有行为）。
- * 传 `false` 改为对齐上游口径：`medium`/`high` → `high`，最强档只认
- * `xhigh`/`max`/`ultra`/`extra_high`。
+ * 传 `false` 改为 `dsh-connect-trae` 口径：`high` → 上游 `high`（中间档）。
  */
 export interface EffortMappingOptions {
   highAsMax?: boolean
 }
 
-/** 归一化一个档位字符串；不认识 → ''（不猜）。 */
+/**
+ * 归一化一个档位字符串；不认识 → ''（不猜）。
+ *
+ * `highAsMax` 三态：
+ *  - `undefined` / `true` —— 旧口径（`high` → `extra_high`）；
+ *  - `false` —— 插件口径（`high` → `high`）。
+ */
 export function normalizeEffortLevel(value: unknown, opts?: EffortMappingOptions): TraeEffortLevel | '' {
   const text = String(value ?? '').trim().toLowerCase().replace(/ /g, '_')
-  const table = opts?.highAsMax === false ? EFFORT_ALIASES_HIGH_IS_MID : EFFORT_ALIASES
+  const table = opts?.highAsMax === false ? EFFORT_ALIASES_PLUGIN : EFFORT_ALIASES
   return table[text] ?? ''
 }
 
