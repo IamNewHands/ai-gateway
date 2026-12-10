@@ -170,6 +170,10 @@ async function sha256Hex(text: string): Promise<string> {
  * 「稳定」是刻意的：同一账号 + 同一模型 + 同一变体恒定映射到同一个 UUID，
  * 让上游能复用远端会话（缓存/workspace 连续），而不是每轮都开一个新 workspace。
  * 显式传入 `sessionId` 时直接用它（测试与排障用）。
+ *
+ * ⚠️ **稳定性也是 991210 死锁的来源**：`operation_in_progress` 是 session 级的重入冲突，
+ * 而恒定 UUID 意味着每轮都在敲同一个卡住的会话。所以 `variant` 兼作「重试代数」的载体
+ * （见 `busySessionVariant`）—— 撞到会话级忙时换一个变体，就换到了一个新 UUID。
  */
 export async function remoteModelSessionId(
   accountId: string,
@@ -181,6 +185,30 @@ export async function remoteModelSessionId(
   if (given) return given
   const material = [accountId || 'default', String(model || 'auto'), variant].join('\u001f')
   return hexToUuid(await sha256Hex(material))
+}
+
+/**
+ * 会话级忙（`991210 operation_in_progress`）时，把变体推进一步，换出一个**新的** UUID。
+ *
+ * ## 为什么必须换 ID 而不是等
+ *
+ * 2026-12-10 16:00 现场：三个账号各等 1 秒重试，**全部还是 409**。因为
+ * `remoteModelSessionId` 是确定性派生的，等待后重试敲的是**同一个**卡住的会话。
+ * 那个会话的旧操作来自更早一轮的 `stop` 没落地（`stop` 走 `waitUntil` 异步回收，
+ * 进程被回收时可能没发出去），它不会自己结束 —— 等多久都没用。
+ *
+ * ## 为什么用变体而不是随机 UUID
+ *
+ * 保留「同一次请求内重试才换 ID」的语义：第一次永远用确定性 ID（缓存收益不变），
+ * 只有真的撞上重入才递增代数。代数进哈希材料，于是得到一个新的、同样可复现的 UUID。
+ *
+ * 上限 3 代：再撞就该换号了（连续三代都是同一个会话在忙，说明不是巧合）。
+ */
+export function busySessionVariant(variant: string, generation: number): string {
+  const gen = Math.max(0, Math.floor(generation))
+  if (gen === 0) return variant
+  const base = String(variant ?? '').trim()
+  return `${base}#busy${gen}`
 }
 
 /**
@@ -614,6 +642,13 @@ export interface CreateRemoteSessionOptions {
    *（源侧 `work_fallback_options` 同款）。
    */
   sessionVariant?: string
+  /**
+   * 会话级重试代数（`991210 operation_in_progress` 时递增）。
+   *
+   * 每 +1 就换出一个新 UUID，绕开「上一次操作还没结束」的那个会话。
+   * 见 `busySessionVariant`。0 / 不传 = 用确定性 ID（正常路径）。
+   */
+  busyGeneration?: number
   /** 客户端请求体（供 reasoning_effort 读取） */
   requestBody?: unknown
   /**
@@ -739,7 +774,7 @@ export async function createRemoteSession(
     enabled: opts.maxMode === true,
   })
   const strategy = useMaxMode ? 'max' : resolved.strategy
-  const variant = useMaxMode ? 'max' : String(opts.sessionVariant ?? '')
+  const variant = busySessionVariant(useMaxMode ? 'max' : String(opts.sessionVariant ?? ''), opts.busyGeneration ?? 0)
   const sessionId = await remoteModelSessionId(accountId, resolved.modelName || model, variant, opts.sessionId)
 
   // ===== 图片：只有「模型声明多模态」才上传 =====
@@ -889,7 +924,7 @@ export async function createRemoteSession(
     ;(err as any).status = resp.status
     ;(err as any).msg = text.slice(0, 500)
     /**
-     * 上游**并发会话上限**，实测两种形态：
+     * 上游**并发/会话占用**，实测两种形态，**语义不同、补救方式也不同**：
      *
      * ```json
      * {"code":991502,"reason":"solo_agent_parallel_limit","limit":2,"running":2}
@@ -897,22 +932,33 @@ export async function createRemoteSession(
      *  "message":"operation_in_progress"}
      * ```
      *
-     * 两者语义相同：**账号的并发槽位已被占满**，不是账号坏了，也不是请求有问题。
-     * 三件事都要区分开：
-     *  - 不该长冷却（账号是好的，槽位很快会释放）；
-     *  - 不该换档位（换 executor 换不掉「该账号还有会话在跑」这个事实）；
-     *  - 只该**换号**或**短暂等待后重试**。
+     * - `991502` = **账号的并发槽位满了**（limit/running 写得很清楚）。换 executor 换不掉
+     *   「该账号还有会话在跑」这个事实，只能**换号**。等待无用：槽位由别的请求占着。
+     * - `991210` = **这个会话上一次的操作还没结束**。这是 `session_id` 级的重入冲突，
+     *   不是账号级。换号同样无用（每个账号都有自己的卡住会话），等待也无用
+     *   （那个操作可能永远不会结束 —— 见下面的现场记录）。
      *
-     * ⚠️ 2026-12-10 现场：`991210` 此前**没被识别**（判据里只有 `991502`），于是落到
-     * `kind='server'` → `noteTraeError` 累计 errCount。三次轮转全撞同一个账号族的
-     * `operation_in_progress`，账号被连续记错，最终整轮退化成 503。这才是那条报错的真因：
-     * 上游在说「稍等」，网关却当成「这台服务器坏了」。
+     * 两者都**不罚号**：账号既没坏也没限流，只是忙。此前 `991210` 没被识别，落到
+     * `kind='server'` → `noteTraeError` 累计 errCount，三个账号各撞一次就把池刷成
+     * 「连续错误」并触发 10 分钟冷却 —— 「上游让我稍等」被网关翻译成「账号不可用」。
      *
-     * `retry_after_seconds` 是上游明确给出的等待时长，比任何本地猜测都准 —— 读出来交给
-     * 调用方做一次短等待重试（见 `proxy.ts` 的 `busyRetryAfterMs` 分支）。
+     * ## 2026-12-10 16:00 现场：为什么 `retry_after_seconds` 不能照字面等
+     *
+     * 三个账号各 `busy-retry wait=1000ms` 后**全部还是 409**。原因是会话 ID 是
+     * **确定性派生**的（`remoteModelSessionId`：accountId+model+variant → 恒定 UUID），
+     * 于是同一账号每轮都在敲**同一个**卡住的会话。上游说「1 秒后重试」，但它没说
+     * 「用同一个 session_id 重试」—— 而那个会话的旧操作是 15:30 那轮的 `stop`
+     * 没落地留下的，它不会自己结束。
+     *
+     * 所以 `991210` 的正确补救是**换 session_id**（见 `busySessionIdBump`），
+     * 等待只作为节流手段保留。
      */
     if (text.includes('solo_agent_parallel_limit') || text.includes('991502') || text.includes('991210') || text.includes('operation_in_progress')) {
       ;(err as any).parallelLimit = true
+      // 会话级重入：与账号槽位满区分开，调用方据此换 session_id 而不是干等。
+      if (text.includes('991210') || text.includes('operation_in_progress')) {
+        ;(err as any).sessionBusy = true
+      }
       const afterSec = Number(/"?retry_after_seconds"?\s*:\s*(\d+(?:\.\d+)?)/.exec(text)?.[1])
       if (Number.isFinite(afterSec) && afterSec > 0) {
         // 夹到 [200ms, 5s]：太短等于空转，太长会吃掉 Workers 的请求预算。

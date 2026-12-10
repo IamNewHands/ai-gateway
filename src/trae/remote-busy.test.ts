@@ -30,7 +30,7 @@
  * 4. 全部账号都忙时，错误码是 `upstream_busy` 而不是 `no_healthy_account`。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createRemoteSession } from './remote'
+import { busySessionVariant, createRemoteSession, remoteModelSessionId } from './remote'
 import { proxyTraeChatRequest } from './proxy'
 
 const UID = 'u_busy'
@@ -103,8 +103,8 @@ function stubBusyCreate(body: string): void {
   }))
 }
 
-describe('建会话 409：并发槽位占满的两种码都要识别', () => {
-  it('991210 operation_in_progress → parallelLimit + 读出 retry_after_seconds', async () => {
+describe('建会话 409：两种码语义不同，必须分开识别', () => {
+  it('991210 operation_in_progress → parallelLimit + sessionBusy + retry_after_seconds', async () => {
     stubBusyCreate(BUSY_BODY)
     const err = await createRemoteSession(makeAccount(), 'deepseek-v4.1-flash', [
       { role: 'user', content: 'hi' },
@@ -113,17 +113,21 @@ describe('建会话 409：并发槽位占满的两种码都要识别', () => {
     expect(err).not.toBeNull()
     // 关键：识别成「忙」，而不是「服务器错」
     expect(err.parallelLimit).toBe(true)
+    // **会话级**重入标记：补救方式是换 session_id，不是换号、不是干等
+    expect(err.sessionBusy).toBe(true)
     // 上游明说 1 秒 → 1000ms（夹在 [200, 5000] 内，原值返回）
     expect(err.busyRetryAfterMs).toBe(1000)
   })
 
-  it('991502 solo_agent_parallel_limit 仍然识别（回归）', async () => {
+  it('991502 solo_agent_parallel_limit 识别为**账号槽位满**，不是会话级忙', async () => {
     stubBusyCreate(LIMIT_BODY)
     const err = await createRemoteSession(makeAccount(), 'deepseek-v4.1-flash', [
       { role: 'user', content: 'hi' },
     ]).then(() => null, (e) => e as any)
 
     expect(err?.parallelLimit).toBe(true)
+    // 账号槽位满 → 换号才有用；换 session_id 换不掉「别的会话占着槽位」
+    expect(err?.sessionBusy).toBeUndefined()
     // 这个码不带 retry_after_seconds → 不编造等待时长
     expect(err?.busyRetryAfterMs).toBeUndefined()
   })
@@ -152,6 +156,37 @@ describe('建会话 409：并发槽位占满的两种码都要识别', () => {
 
     expect(err?.parallelLimit).toBeUndefined()
     expect(err?.busyRetryAfterMs).toBeUndefined()
+    expect(err?.sessionBusy).toBeUndefined()
+  })
+})
+
+describe('busySessionVariant：会话级忙时换出新 session_id（不能靠等）', () => {
+  it('代数 0 = 原样（正常路径保留确定性 ID 的缓存收益）', () => {
+    expect(busySessionVariant('', 0)).toBe('')
+    expect(busySessionVariant('work-fallback', 0)).toBe('work-fallback')
+  })
+
+  it('代数递增 → 变体变化 → 哈希材料变化 → 新 UUID', async () => {
+    const gen0 = await remoteModelSessionId(UID, 'deepseek-v4.1-flash', busySessionVariant('', 0))
+    const gen1 = await remoteModelSessionId(UID, 'deepseek-v4.1-flash', busySessionVariant('', 1))
+    const gen2 = await remoteModelSessionId(UID, 'deepseek-v4.1-flash', busySessionVariant('', 2))
+
+    // 这是修复的核心：不换 ID 的话重试敲的还是同一个卡住的会话
+    expect(gen1).not.toBe(gen0)
+    expect(gen2).not.toBe(gen1)
+    expect(gen2).not.toBe(gen0)
+  })
+
+  it('同代数可复现（不是随机 UUID，便于排障对照）', async () => {
+    const a = await remoteModelSessionId(UID, 'm', busySessionVariant('', 1))
+    const b = await remoteModelSessionId(UID, 'm', busySessionVariant('', 1))
+    expect(a).toBe(b)
+  })
+
+  it('与已有变体叠加（work-fallback 也有自己的代数空间）', () => {
+    expect(busySessionVariant('work-fallback', 1)).toBe('work-fallback#busy1')
+    // 不同变体不同代数 → 四个互不相同的 id
+    expect(busySessionVariant('', 1)).not.toBe(busySessionVariant('work-fallback', 1))
   })
 })
 

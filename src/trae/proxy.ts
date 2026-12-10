@@ -854,8 +854,8 @@ async function proxyTraeRemoteRequest(
       let usedTier = agentType
       let terminalResponse: Response | null = null
       let tierFallbackUsed = false
-      /** 上游 `retry_after_seconds` 的原地重试用掉了没有（每账号每请求最多一次）。 */
-      let busyRetried = false
+      /** 会话级忙的重试代数：每撞一次 `991210` +1，换出一个新 session_id（见 busySessionVariant）。 */
+      let busyGeneration = 0
 
       for (const tier of tiers) {
         if (session) break
@@ -878,6 +878,7 @@ async function proxyTraeRemoteRequest(
               ? provider.traeMaxHistoryChars
               : TRAE_REMOTE_QUERY_MAX_CHARS,
             sessionVariant: tierFallbackUsed ? 'work-fallback' : '',
+            busyGeneration,
             effortHighAsMax: provider.traeEffortHighAsMax !== false,
           })
           // 登记存活会话（见 session-registry 注释）：隔离进程若在「建会话」与「回收」
@@ -999,25 +1000,41 @@ async function proxyTraeRemoteRequest(
           // 991210）：账号资源被占满，换 executor 换不掉占用。
           const parallelLimit = (e as { parallelLimit?: boolean }).parallelLimit === true
           /**
-           * 上游明确给了 `retry_after_seconds` 时，**原地等一次**再重试同账号同档位。
+           * 上游忙的补救，**按语义分两种**（见 `createRemoteSession` 的 409 注释）：
            *
-           * 为什么不直接换号：三个账号同时被占满时，换号只是把同样的 409 在另一个账号上
-           * 再撞一遍（2026-12-10 现场正是如此 —— 三个 uid 各撞一次 `operation_in_progress`，
-           * 最后整轮 503）。上游说「1 秒后就好」，等 1 秒的成功率远高于换号。
+           *  - `991210 operation_in_progress` = **这个会话**上一次的操作没结束。
+           *    换号无用（每个账号都有自己的卡住会话）、等待无用（那个操作可能永远不结束）。
+           *    唯一有效的动作是**换一个新的 session_id** —— 把重试代数 +1 重发。
+           *    2026-12-10 16:00 现场：三个账号各等 1 秒后全部还是 409，正是因为
+           *    确定性会话 ID 让每次重试都敲同一个卡住的会话。
            *
-           * 只重试一次（`busyRetried`），且不消耗账号轮转位：这是同一账号的同一个请求。
-           * 等待期间不罚号 —— 它既没坏、也没限流，只是忙。
+           *  - `991502 solo_agent_parallel_limit` = **账号**并发槽位满。
+           *    换 ID 无用（槽位是被别的会话占着），只能换号。
+           *
+           * 两者都**不罚号**：账号既没坏也没限流。
            */
+          const sessionBusy = (e as { sessionBusy?: boolean }).sessionBusy === true
           const busyAfterMs = (e as { busyRetryAfterMs?: number }).busyRetryAfterMs
-          if (parallelLimit && typeof busyAfterMs === 'number' && busyAfterMs > 0 && !busyRetried) {
-            busyRetried = true
+          if (sessionBusy && busyGeneration < 3) {
+            busyGeneration += 1
+            const wait = typeof busyAfterMs === 'number' && busyAfterMs > 0 ? busyAfterMs : 0
             const msg = `[trae-remote] provider=${provider.id} uid=${account.uid} model=${configName}`
-              + ` phase=busy-retry tier=${tier} wait=${busyAfterMs}ms`
+              + ` phase=busy-new-session tier=${tier} gen=${busyGeneration} wait=${wait}ms`
               + ` reason=${((e as Error).message || String(e)).slice(0, 120)}`
             console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含凭据
             writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响流 */ })
-            await new Promise((r) => setTimeout(r, busyAfterMs))
+            // 短暂的 retry_after 仍然遵守：它是上游给的节流信号，与换 ID 不冲突。
+            if (wait > 0) await new Promise((r) => setTimeout(r, wait))
             continue
+          }
+          // 账号槽位满（991502）：换 ID 无用，换号。等待也不做 —— 槽位由别的请求占着。
+          if (parallelLimit && !sessionBusy) {
+            const msg = `[trae-remote] provider=${provider.id} uid=${account.uid} model=${configName}`
+              + ` phase=parallel-limit tier=${tier} rotate=account`
+              + ` reason=${((e as Error).message || String(e)).slice(0, 120)}`
+            console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含凭据
+            writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响流 */ })
+            break
           }
           // Agent 起步失败（**建会话**失败 或 **迟迟没有首个模型事件**）→ 换 Work 档位再试一次。
           if (tier === 'solo_agent_remote' && !tierFallbackUsed && !parallelLimit) {
