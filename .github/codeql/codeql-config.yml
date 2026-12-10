@@ -1,0 +1,37 @@
+# CodeQL 高级配置（advanced setup）
+#
+# 为什么存在：本仓曾长期被 `js/clear-text-logging` 的一族告警刷屏。该查询的 source
+# 是**按名字猜**的（CodeQL `HeuristicNames`）——变量名/属性名命中 `apiKeys`、`oauth*`
+# 即当作敏感数据，而本仓 Provider schema 恰好就叫 `provider.apiKeys` / `provider.oauth`，
+# 天然撞名。实锤见 CODING_NOTES.md §493：`src/proxy.ts` 只打印两个普通 string 形参
+# （providerId、model）也被判为泄露，污点顺着 Provider 对象流动，**改日志字段/脱敏打印
+# 都消不掉这一族告警**。
+#
+# 历史处理方式是逐条 dismiss（reason = false positive），代价是每轮新代码/新提交都会
+# 重新冒出一批同类告警，需要人工再 dismiss 一遍。2026-12-10 这一轮是 31 条。
+#
+# 现在的取舍：**整仓排除这一条查询**。这是人的决定，不是自动优化——
+#  - 失去：CodeQL 不再帮我们发现真实的 clear-text 凭据落日志（例如有人真的写了
+#    `console.log(provider.apiKeys[0].key)`）。
+#  - 得到：告警面板归零且不再复发，其余查询照常生效。
+#  - 兜底：真正防凭据外泄靠的是**代码层面的显式脱敏**（`src/admin.ts` 的
+#    `sanitizeLogText`、`src/trae/resource-upload.ts` 的 `redactCredentials`），
+#    不靠这条启发式查询。
+#
+# 想恢复该查询：删掉下面 query-filters 这一段即可（会重新冒出同类告警，属预期）。
+
+name: "ai-gateway CodeQL config"
+
+# 排除的查询：仅此一条，不整包排除 queries
+query-filters:
+  - exclude:
+      id: js/clear-text-logging
+
+# 只排除构建产物与依赖目录。**不要**在这里加 probe/ 或 docs/：
+# probe/ 是被跟踪的真实源码（probe/worker.ts 等），docs/ 已被 .gitignore 排除、
+# CI checkout 里本来就不存在，写进来只会让人误以为已经扫过了。
+paths-ignore:
+  - '**/node_modules'
+  - '**/dist'
+  - '**/.wrangler'
+  - '**/.wrangler-logs'

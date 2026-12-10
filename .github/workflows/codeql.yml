@@ -1,0 +1,67 @@
+name: CodeQL
+
+# 从 default setup 切到 advanced setup 的原因见 .github/codeql/codeql-config.yml 顶部注释：
+# 需要 query-filters 排除 js/clear-text-logging（命名启发式误报一族），而 default setup
+# 不支持自定义配置。
+#
+# **切换必须成对做**：启用本 workflow 前，先在仓库 Settings → Code security →
+# Code scanning 关掉 default setup，否则 GitHub 会报 "advanced setup already exists" /
+# 两套配置互相覆盖。API 方式：PATCH /repos/{owner}/{repo}/code-scanning/default-setup
+# body {"state":"not-configured"}。
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # 每周一 03:17 UTC（= 北京 11:17）全量扫一次，与原先 default setup 的 weekly 对齐
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+# 最小权限：只需写 security-events 上报结果，读取仓库内容
+permissions:
+  contents: read
+  security-events: write
+  # 仅 pull_request 事件需要（读取 PR 元信息）
+  pull-requests: read
+  # 仅私有仓 + 复用 workflow 时需要，公开仓无副作用
+  actions: read
+
+# 同一分支上新的扫描取代旧的，避免排队堆积
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # 三个语言必须全覆盖：漏掉哪个，哪部分代码就不再被扫。
+        # javascript-typescript 覆盖 src/ 全部；python 覆盖 scripts/；actions 覆盖 .github/workflows/。
+        language:
+          - javascript-typescript
+          - python
+          - actions
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: '/language:${{ matrix.language }}'
