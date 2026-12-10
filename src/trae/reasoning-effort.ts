@@ -328,6 +328,121 @@ export function clampEffortLevel(requested: TraeEffortLevel | '', supported: Tra
 }
 
 /**
+ * `dsh-connect-trae` 的 `WIRE_EFFORT_MAP` 原表（index.js:511-517），逐字对齐。
+ *
+ * ```js
+ * low: "light", medium: "medium", high: "high", xhigh: "extra_high", max: "max"
+ * ```
+ *
+ * ## 与上面几张表的关键区别：**它不是"归一化到三档"**
+ *
+ * 上面两张表把一切折进 `TRAE_EFFORT_LEVELS`（只有 `light`/`high`/`extra_high` 三个值），
+ * 因为 `custom_model.reasoning_effort_config` 只声明这三档、且要用索引做钳制。
+ *
+ * 这张表是**SOLO 顶层字段**的翻译表，语义完全不同：
+ *  - 上游 `llm_utils_chat` 的 `reasoning_effort` 是**字符串直传**，没有"声明列表"可查；
+ *  - 所以不能钳制（钳制需要一份可信的档位清单，SOLO 目录不提供）；
+ *  - 插件因此选择：认识的词翻译成上游拼写，**不认识的词直接删字段**，让上游用它自己的默认档。
+ *
+ * `max` 在这张表里映射成 `'max'` 而不是 `'extra_high'` —— 这是插件的原样行为，
+ * 也与上游未来可能发布 `max` 的预期一致。若上游不认，它自己会忽略。
+ */
+const SOLO_WIRE_EFFORT_MAP: Record<string, string> = {
+  low: 'light',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'extra_high',
+  max: 'max',
+}
+
+/**
+ * 把客户端的档位词翻译成 **SOLO 顶层 `reasoning_effort`** 的上游拼写。
+ *
+ * 返回 `''` = **不要下发这个字段**（不是"下发空串"）。
+ *
+ * ## 为什么 SOLO 也需要翻译（此前漏了）
+ *
+ * 插件在 `prepareSoloBody` 里把 `reasoning_effort` 作为 `llm_utils_chat` 的**顶层字段**
+ * 直传（index.js:6463），并在 `solo-bridge.ts` 里先经 `WIRE_EFFORT_MAP` 翻译。
+ * 本仓库的 SOLO 路径此前**原样透传** DSH 的档位词：
+ *
+ * | DSH | 插件发 | 旧网关发 |
+ * |---|---|---|
+ * | `low` | `light` | `low` ❌ |
+ * | `xhigh` | `extra_high` | `xhigh` ❌ |
+ * | `high` | `high` | `high` ✓ |
+ *
+ * `low` / `xhigh` 不是上游词汇，上游会忽略它 —— 于是模型跑在自己的默认档上，
+ * 用户以为自己在调强度，实际什么都没发生。这不会让模型"变笨"（默认档通常是 `high`），
+ * 但会让 `low`（想更快）和 `xhigh`（想更强）**两个方向同时失效**。
+ *
+ * ## 为什么接受 `medium` / `max` 这两个上游未必支持的词
+ *
+ * 与插件同一取舍：它们是上游**自己的**词汇（`trae-chat-core.model.reasoning_effort.*`
+ * 的 i18n 键里就有），只是当前未对所有模型发布。发出去最坏是被忽略（等于不发），
+ * 而不发则一定会退回默认档。既然 SOLO 没有声明清单可查，**保留用户意图**比替上游猜更合适。
+ *
+ * ## 为什么"不认识就删"而不是"退到 high"
+ *
+ * 插件把这条写成了硬规则（issue #60）：旧实现 `effort === 'low' ? 'light' : ... : 'high'`
+ * 会把**每一个**未识别的词都发成 `high` —— 那不是无害的默认值，而是一次**静默降级**：
+ * 用户选 Max 得到的是 `high`，既没报错也没日志。删字段则让上游用它真实的默认档，
+ * 至少那个值是模型自己的行为，而不是我们替它编的。
+ */
+export function soloWireEffort(value: unknown): string {
+  const text = String(value ?? '').trim().toLowerCase().replace(/ /g, '_')
+  if (!text) return ''
+  const direct = SOLO_WIRE_EFFORT_MAP[text]
+  if (direct) return direct
+  // 上游原生拼写（客户端直接说 `light` / `extra_high`）原样放行。
+  if (text === 'light' || text === 'extra_high') return text
+  // 其余别名（minimal / none / ultra / very_high …）折进最近的已知档，
+  // 但**只在能确定语义时**：none/minimal 明确表示"最弱"，ultra/very_high 明确表示"最强"。
+  const viaClientTable = normalizeEffortLevel(text, { highAsMax: false })
+  if (viaClientTable) return SOLO_WIRE_EFFORT_MAP[viaClientTable] ?? viaClientTable
+  return ''
+}
+
+/**
+ * 把档位写进 SOLO 请求体的**顶层** `reasoning_effort`（返回新对象，不改入参）。
+ *
+ * 与 `applyReasoningEffort`（写 `custom_model`，仅 Remote）是一对平行实现：
+ * 两条传输承载档位的**位置不同**，不能互相替代。
+ *
+ * - 无档位请求 → 删掉入参里已有的 `reasoning_effort`（不让它裸奔到上游）；
+ * - 档位词不认识 → 同样删掉（见 `soloWireEffort` 的注释）。
+ *
+ * 返回 `[新 body, 实际下发值]`；未下发时值为 `''`。
+ */
+export function applySoloReasoningEffort(
+  body: Record<string, unknown> | null | undefined,
+  opts?: EffortMappingOptions
+): [Record<string, unknown>, string] {
+  if (!body || typeof body !== 'object') return [{}, '']
+  /**
+   * ⚠️ 必须优先用**原始词**，不能用 `requestedEffortLevel` 的结果。
+   *
+   * 后者是给 Remote 的 `custom_model` 用的三档归一化表：它会把 `high` 折成
+   * `extra_high`、`low` 折成 `light`。拿归一化结果再喂 `soloWireEffort`，
+   * 就等于让 SOLO 也吃 Remote 的三档口径 —— `high` 会被当成 `extra_high` 发出去，
+   * 正是我们要修的那个「过度思考」。SOLO 的上游词汇是**五档**，不是三档。
+   *
+   * `budget_tokens` 是唯一需要归一化的入口（它没有对应的词，只有数字），
+   * 所以只在原始词是预算形态时才回退到 `requestedEffortLevel`。
+   */
+  const raw = rawRequestedEffort(body)
+  const source = raw.startsWith('budget_tokens=') ? requestedEffortLevel(body, opts) : raw
+  const wire = soloWireEffort(source)
+  const updated: Record<string, unknown> = { ...body }
+  if (!wire) {
+    delete updated['reasoning_effort']
+    return [updated, '']
+  }
+  updated['reasoning_effort'] = wire
+  return [updated, wire]
+}
+
+/**
  * 把档位写进 `custom_model`（返回新对象，不改入参）。
  *
  * **键名互斥**是硬约束：模型对象里已经有 `reasoning_effort_level` 就写它、删掉

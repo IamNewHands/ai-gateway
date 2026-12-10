@@ -27,7 +27,7 @@ import {
   touchRemoteSession,
   unregisterRemoteSession,
 } from './session-registry'
-import { rawRequestedEffort, reasoningDisabledByRequest, requestedEffortLevel, type EffortMappingOptions, type TraeEffortLevel } from './reasoning-effort'
+import { applySoloReasoningEffort, rawRequestedEffort, reasoningDisabledByRequest, requestedEffortLevel, type EffortMappingOptions, type TraeEffortLevel } from './reasoning-effort'
 import { applyThinkEffort } from './think-effort'
 import type { TraeRemoteEvent } from './types'
 import type { SOLOStreamError, TraeAccount } from './types'
@@ -1320,6 +1320,8 @@ export async function proxyTraeChatRequest(
     : null
   const effortLevel = requestedEffortLevel(body, effortOpts)
     || (rescuedEffort ? requestedEffortLevel(rescuedEffort, effortOpts) : '')
+  /** SOLO 顶层档位已翻译成上游拼写的值（`''` = 不下发）。Remote 分支不使用它。 */
+  let soloEffortApplied = ''
 
   // SOLO/IDE 没有承载档位的字段 → 用提示词注入表达（可选，默认关闭）。
   // 必须在 prepareBody 之前改 messages（它会把字符串 content 转成块数组）。
@@ -1341,6 +1343,26 @@ export async function proxyTraeChatRequest(
   //    不影响使用」的落点：未配置该字段的提供商一个分支都不会进。
   if (provider.traeUpstreamEndpoint === 'remote') {
     return proxyTraeRemoteRequest(env, provider, body, configName, stream, ctx)
+  }
+
+  // SOLO/IDE 的档位承载位置是**请求体顶层 `reasoning_effort`**（不是 `custom_model`，
+  // 那是 Remote 专用）。插件同款（`prepareSoloBody`，index.js:6463）：先经
+  // `WIRE_EFFORT_MAP` 把 DSH 的档位词翻成上游拼写，认不出的词**删字段**而不是猜一个。
+  //
+  // 为什么必须在这一步做：`prepareBody` 会重写 `config_name` / `model` / 会话 id，
+  // 但**不碰** `reasoning_effort`（探针实测会原样透传）—— 这里就是唯一能改它的地方。
+  // 此前这条路径把 `low` / `xhigh` 原样发出去：两者都不是上游词汇，会被忽略，
+  // 于是「想更快」和「想更强」两个方向同时静默失效。
+  if (!soloEffortApplied) {
+    const [effortBody, soloEffort] = applySoloReasoningEffort(body, effortOpts)
+    body = effortBody
+    soloEffortApplied = soloEffort
+    if (soloEffort) {
+      const msg = `[trae-effort] provider=${provider.id} model=${configName}`
+        + ` solo_wire=${soloEffort} req=${rawRequestedEffort(body) || '(none)'}`
+      console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）：仅档位与模型名，无凭据
+      writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响转发 */ })
+    }
   }
 
   // 1. 若显式请求 Work 专属通道模型（且未携带外部自定义 tools），直接走 Work 通道
