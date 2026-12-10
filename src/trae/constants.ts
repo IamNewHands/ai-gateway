@@ -153,6 +153,61 @@ export function isWorkModel(model: string): boolean {
   return m.includes('work') || m.includes('agent') || model.includes('Flash-Official') || model.toLowerCase().endsWith('-official')
 }
 
+// ===== SOLO/IDE 函数作用域（function / X-Ide-Function） =====
+
+/**
+ * `llm_utils_chat` 的 `function` 取值（同时进请求体与 `X-Ide-Function` / `X-App-Function` 头）。
+ *
+ * ## 为什么这是个「智商」问题，不是风格问题
+ *
+ * TRAE 的模型目录与上游配置**按 function 隔离**：同一 `config_name` 在不同 function 下
+ * 可能绑到不同的上游配置（甚至同名模型只在某一个 function 的目录里存在）。三条作用域对应
+ * 官方客户端的三个入口：
+ *
+ * | function | 客户端入口 | 备注 |
+ * |---|---|---|
+ * | `solo_work_lite` | TraeWork Lite 兼容适配器 | **本仓库历史默认**；源侧称其为 legacy adapter |
+ * | `chat_v3` | TraeCode IDE 主聊天 | 通用池，排队较重 |
+ * | `solo_agent` | TraeCode SOLO Agent | SOLO 原生目录（`solo_agent` ⊇ `solo_agent_remote`） |
+ *
+ * 源侧 `trae_client.py` 的注释写得很直白：`llm_utils_chat` 是 legacy Work Lite adapter，
+ * 它不暴露 native model function / provider binding。反代长期只走这一条，于是「同一个模型
+ * 名，反代比客户端笨、思考还更长」——这是**换错了作用域**的典型症状，不是模型被降智。
+ *
+ * ## 默认值为什么不变
+ *
+ * 改默认值会让所有既有部署的请求体/请求头同时变化，而作用域切换对**不同账号**的收益不一致
+ *（有的账号在 `chat_v3` 里没有该模型，会 4001）。所以这里是纯 opt-in：未配置 = 一个字节都不变。
+ */
+export const TRAE_SOLO_FUNCTIONS = ['solo_work_lite', 'chat_v3', 'solo_agent'] as const
+export type TraeSoloFunction = (typeof TRAE_SOLO_FUNCTIONS)[number]
+
+/** 默认作用域（= 改动前的硬编码值，保证未配置时逐字节等价）。 */
+export const TRAE_DEFAULT_SOLO_FUNCTION: TraeSoloFunction = 'solo_work_lite'
+
+/** 归一化 function 取值：非法/空 → `undefined`（= 用默认值）。 */
+export function normalizeSoloFunction(value: unknown): TraeSoloFunction | undefined {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return (TRAE_SOLO_FUNCTIONS as readonly string[]).includes(text)
+    ? (text as TraeSoloFunction)
+    : undefined
+}
+
+/**
+ * 解析本次请求实际下发的 function。
+ *
+ * 只有 `solo_agent` / `chat_v3` 会改请求头；默认值走原路径（不带 `X-Ide-Function`），
+ * 这样「未配置」与「显式选 solo_work_lite」在线上是同一条字节序列。
+ */
+export function resolveSoloFunction(value: unknown): TraeSoloFunction {
+  return normalizeSoloFunction(value) ?? TRAE_DEFAULT_SOLO_FUNCTION
+}
+
+/** 该作用域是否需要补 `X-Ide-Function` / `X-App-Function` 头（默认作用域不补，保持原样）。 */
+export function soloFunctionNeedsHeader(fn: TraeSoloFunction): boolean {
+  return fn !== TRAE_DEFAULT_SOLO_FUNCTION
+}
+
 /** 默认模型（实测可用） */
 export const TRAE_DEFAULT_MODEL = 'glm-5.2'
 

@@ -554,8 +554,46 @@ export function boundRemoteQuery(
   return { messages: out, chars, droppedMessages, truncatedMessages }
 }
 
+/**
+ * `prepareBody` 的可选项。
+ *
+ * 三个字段都可选。`soloFunction` / `modelName` 不传时**不产生任何新字段**（与改动前逐字节
+ * 等价）；`sessionId` 不传时仍会现生成一个 UUID —— 那是本次改动**有意**加进请求体的字段
+ *（理由见 `PrepareBodyOptions.sessionId`），不是可选行为。
+ */
+export interface PrepareBodyOptions {
+  /**
+   * `function` 作用域（`solo_work_lite` / `chat_v3` / `solo_agent`）。
+   * 不传 → `TRAE_CONSTANTS.Function`（= `solo_work_lite`，历史行为）。
+   */
+  soloFunction?: string
+  /**
+   * 会话/请求 ID。不传 → 每次调用现生成一个 UUID。
+   *
+   * ## 为什么必须带（这不是「可有可无的元数据」）
+   *
+   * 源侧 `build_llm_chat_body` 的 body 里有 `session_id` + `request_id`，本仓库此前一个都
+   * 没发。缺它的直接后果有两条，都表现为「又慢又贵」：
+   *  1. **上游前缀缓存拿不到锚点**：同一段 system/工具目录在多轮里被反复当新输入计费，
+   *     首 token 时间也不会因为缓存命中而下降；
+   *  2. **账单按请求合并**：源侧记录过 `llm_utils_chat` 按 `session_id` 累计商业账单，
+   *     复用同一个 ID 会把多轮用量算到一条上。
+   *
+   * 所以默认**每请求一个新 UUID**（与源侧 `build_llm_chat_body` 同口径：调用方没给就
+   * `uuid4()`），调用方显式给了才复用 —— 复用是调用方的显式决定，不由我们替它合并账单。
+   */
+  sessionId?: string
+  /**
+   * `model_name`（目录里的 raw model 名）。仅当它**确实不同于** `config_name` 时才会写入。
+   *
+   * 源侧同款门禁：把公开显示名（`kimi-k3`）塞进 `model_name` 正是被上游判
+   * `4023 model unknown` 的原因，所以「不确定就不写」是这里的正确行为。
+   */
+  modelName?: string
+}
+
 /** 单 pass 改写；无法解析时原样返回。 */
-export function prepareBody(src: string): string {
+export function prepareBody(src: string, opts?: PrepareBodyOptions): string {
   if (!src) return src
   let obj: Record<string, any>
   try {
@@ -565,7 +603,7 @@ export function prepareBody(src: string): string {
   }
   if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return src
   obj['stream'] = true
-  obj['function'] = TRAE_CONSTANTS.Function
+  obj['function'] = opts?.soloFunction || TRAE_CONSTANTS.Function
 
   if (Array.isArray(obj['messages'])) {
     for (const mi of obj['messages']) {
@@ -615,6 +653,23 @@ export function prepareBody(src: string): string {
   if (model === '') model = TRAE_DEFAULT_MODEL
   obj['config_name'] = model
   obj['model'] = model
+
+  // `model_name`：只有调用方给了**不同**的 raw model 名时才写（见 PrepareBodyOptions.modelName）。
+  const rawModelName = typeof opts?.modelName === 'string' ? opts.modelName.trim() : ''
+  if (rawModelName && rawModelName !== model) obj['model_name'] = rawModelName
+
+  // 会话/请求 ID：调用方没给就现生成（源侧 `build_llm_chat_body` 同口径）。
+  // 两者写同一个值 —— 源侧也是 `session_id = request_id = <uuid>`，把「一轮请求」既当会话
+  // 又当账单键；分开给两个不同的值会让上游把同一轮算成两条。
+  if (!obj['session_id']) {
+    const sid = typeof opts?.sessionId === 'string' && opts.sessionId.trim() !== ''
+      ? opts.sessionId.trim()
+      : crypto.randomUUID()
+    obj['session_id'] = sid
+    if (!obj['request_id']) obj['request_id'] = sid
+  } else if (!obj['request_id']) {
+    obj['request_id'] = obj['session_id']
+  }
 
   normalizeToolChoice(obj)
   normalizeTools(obj)

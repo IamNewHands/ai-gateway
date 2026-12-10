@@ -288,6 +288,18 @@ function normalizeTraeRemoteEffort(value: unknown): string | undefined {
 }
 
 /**
+ * 归一 SOLO/IDE 函数作用域（`solo_work_lite` / `chat_v3` / `solo_agent`）。
+ *
+ * 非法值 / 空值一律视为「未设置」= 走默认作用域（`solo_work_lite`），保证旧配置与
+ * 前端未渲染该字段时行为不变。见 `Provider.traeSoloFunction`。
+ */
+function normalizeTraeSoloFunction(value: unknown): 'solo_work_lite' | 'chat_v3' | 'solo_agent' | undefined {
+  return typeof value === 'string' && ['solo_work_lite', 'chat_v3', 'solo_agent'].includes(value)
+    ? (value as 'solo_work_lite' | 'chat_v3' | 'solo_agent')
+    : undefined
+}
+
+/**
  * 归一 Cline 上游钉住表（移植 cline-pass-switcher）：丢弃非法 pinMode/sort 与空 key，
  * `upstreams` / `exclude` 只留非空字符串并去重；三项都空的配置不落库。
  * 无有效项返回 undefined（= 完全注入，回落网关自动选渠道）。
@@ -413,6 +425,9 @@ export async function handleCreateProvider(c: Context<AppEnv>) {
     traeRemoteAgentType: normalizeTraeRemoteAgentType(body.traeRemoteAgentType),
     traeRemoteReasoningEffort: normalizeTraeRemoteEffort(body.traeRemoteReasoningEffort),
     traeRemoteMaxMode: body.traeRemoteMaxMode,
+    traeSoloFunction: normalizeTraeSoloFunction(body.traeSoloFunction),
+    traeEffortHighAsMax: body.traeEffortHighAsMax ?? undefined,
+    traeThinkEffortPrompt: body.traeThinkEffortPrompt ?? undefined,
     accountSpread: body.accountSpread,
     upstreamUserAgent: upstreamUserAgent || undefined,
     upstreamHeaders: Object.keys(upstreamHeaders.value).length > 0 ? upstreamHeaders.value : undefined,
@@ -494,6 +509,9 @@ export async function handleUpdateProvider(c: Context<AppEnv>) {
   if (body.traeRemoteAgentType !== undefined) updates.traeRemoteAgentType = normalizeTraeRemoteAgentType(body.traeRemoteAgentType) ?? undefined
   if (body.traeRemoteReasoningEffort !== undefined) updates.traeRemoteReasoningEffort = normalizeTraeRemoteEffort(body.traeRemoteReasoningEffort) ?? undefined
   if (body.traeRemoteMaxMode !== undefined) updates.traeRemoteMaxMode = body.traeRemoteMaxMode ?? undefined
+  if (body.traeSoloFunction !== undefined) updates.traeSoloFunction = normalizeTraeSoloFunction(body.traeSoloFunction) ?? undefined
+  if (body.traeEffortHighAsMax !== undefined) updates.traeEffortHighAsMax = body.traeEffortHighAsMax ?? undefined
+  if (body.traeThinkEffortPrompt !== undefined) updates.traeThinkEffortPrompt = body.traeThinkEffortPrompt ?? undefined
   if (body.accountSpread !== undefined) updates.accountSpread = body.accountSpread ?? undefined
   // 提示词模式三值（移植 ff64ecd 的 append）：非法值不落库，回落 undefined（=passthrough）
   if (body.promptMode !== undefined) {
@@ -671,6 +689,9 @@ export async function handleUpsertProvider(c: Context<AppEnv>) {
   if (body.traeRemoteAgentType !== undefined) updates.traeRemoteAgentType = normalizeTraeRemoteAgentType(body.traeRemoteAgentType) ?? undefined
   if (body.traeRemoteReasoningEffort !== undefined) updates.traeRemoteReasoningEffort = normalizeTraeRemoteEffort(body.traeRemoteReasoningEffort) ?? undefined
   if (body.traeRemoteMaxMode !== undefined) updates.traeRemoteMaxMode = body.traeRemoteMaxMode ?? undefined
+  if (body.traeSoloFunction !== undefined) updates.traeSoloFunction = normalizeTraeSoloFunction(body.traeSoloFunction) ?? undefined
+  if (body.traeEffortHighAsMax !== undefined) updates.traeEffortHighAsMax = body.traeEffortHighAsMax ?? undefined
+  if (body.traeThinkEffortPrompt !== undefined) updates.traeThinkEffortPrompt = body.traeThinkEffortPrompt ?? undefined
   if (body.accountSpread !== undefined) updates.accountSpread = body.accountSpread ?? undefined
 
   // keys 合并：以现有为底，按 key 字符串去重追加，保留原 enabled

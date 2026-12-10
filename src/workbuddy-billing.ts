@@ -194,6 +194,10 @@ async function billingCallOnce(
     // 未经本环境实测不应改动——避免"为对齐而引入回归"。
     'User-Agent': 'Go-http-client/2.0',
   }
+  // 客户端身份头组（桌面端 5.11.3 起，官方对 AuthService 的 axios —— 即积分/签到这六个
+  // 请求 —— 也注入这组头）。官方该链路 UA 是 `axios/1.16.1`，本仓保留 Go-http-client
+  // （见上，实测结论），但身份头与 UA 是两条独立的风控信号，故这里按官方补齐。
+  injectWorkbuddyClientIdentity(headers, realm)
   if (opts?.extraHeaders) Object.assign(headers, opts.extraHeaders)
   const body = opts && opts.body !== undefined ? JSON.stringify(opts.body) : '{}'
   // 瞬时失败（网络层 / 5xx / 无信封 403）原样重发；见 fetchWithTransientRetry。
@@ -228,7 +232,7 @@ async function billingCallOnce(
   return env.data
 }
 
-import { parseJwtClaims, isWafBlocked } from './workbuddy-upstream'
+import { parseJwtClaims, isWafBlocked, injectWorkbuddyClientIdentity } from './workbuddy-upstream'
 import { newMessageId } from './workbuddy-session-ids'
 
 // ===== 瞬时失败重试与失败原因整形（国际版 CF 边缘拦截页兜底） =====
@@ -695,8 +699,67 @@ export async function fetchWorkbuddyCredits(
   return { totalRemain, totalUsed, totalSize, packCount, packages }
 }
 
-/** 拉取套餐类型：POST /v2/billing/meter/get-payment-type → paymentType（free/paid…）。失败返回空串。 */
-export async function fetchWorkbuddyPaymentType(
+/**
+ * 签到活动状态（season 级）：`POST /v2/billing/meter/checkin-activity-status`。
+ *
+ * ## 为什么需要（2026-12-10）
+ *
+ * 签到不是永久活动，而是按 **season** 发放：每季有明确的 `end_time`，到期后规则更换。
+ * 官方 2026-12-05 的接口实测显示 season 10 的 `end_time = 2026-12-31 23:59:59`。
+ * 网关此前**完全不看这个字段**——活动结束当天，签到会突然开始返回业务错误，
+ * 而面板只会显示「签到失败」，看不出是活动到期（用户第一反应会是「账号坏了」）。
+ *
+ * 本函数只**读取**活动状态（`checkin-activity-status` 语义上是查询，实测无副作用），
+ * 供签到结果附带 `activityEndAt`，由调用方决定是否告警。失败返回 null（不阻断签到）。
+ */
+export interface CheckinActivityStatus {
+  /** 活动结束时刻（epoch ms）；0 = 上游未下发 */
+  endAt: number
+  /** 距离结束的剩余时长（ms）；endAt=0 时为 0 */
+  remainingMs: number
+  /** 上游原始状态串（active / ended / …），仅用于展示与排查 */
+  state: string
+}
+
+export async function fetchCheckinActivityStatus(
+  token: string,
+  realm: 'cn' | 'global',
+  opts?: { uid?: string; enterpriseId?: string; deviceToken?: string; onAuthRejected?: (err: BillingError) => Promise<string | null> }
+): Promise<CheckinActivityStatus | null> {
+  const extraHeaders: Record<string, string> = {}
+  if (opts?.uid) extraHeaders['X-User-Id'] = opts.uid
+  if (opts?.enterpriseId) {
+    extraHeaders['X-Enterprise-Id'] = opts.enterpriseId
+    extraHeaders['X-Tenant-Id'] = opts.enterpriseId
+  }
+  if (opts?.deviceToken) extraHeaders['X-Device-Token'] = opts.deviceToken
+  try {
+    const data = await billingCall(token, billingMeterPaths('checkin-activity-status', realm)[0], realm, {
+      paths: billingMeterPaths('checkin-activity-status', realm),
+      extraHeaders,
+      onAuthRejected: opts?.onAuthRejected,
+    })
+    const m = (data || {}) as Record<string, unknown>
+    // 上游字段名在历史版本里出现过 end_time / endTime / activity_end_time 三种写法，
+    // 逐个试（都是同一语义），全部缺失才判「未下发」。
+    const raw = m['end_time'] ?? m['endTime'] ?? m['activity_end_time'] ?? m['activityEndTime']
+    const endAt = parseCstWallClock(typeof raw === 'string' ? raw : '') ?? 0
+    const now = Date.now()
+    return {
+      endAt,
+      remainingMs: endAt > now ? endAt - now : 0,
+      state: String(m['state'] ?? m['status'] ?? ''),
+    }
+  } catch {
+    // 查询失败不阻断签到：这是**预警**信息，不是签到前置条件
+    return null
+  }
+}
+
+/** 签到活动到期预警阈值：剩余不足 7 天即告警（留出重新评估方案的时间）。 */
+export const CHECKIN_ACTIVITY_WARN_MS = 7 * 24 * 60 * 60 * 1000
+
+/** 拉取套餐类型：POST /v2/billing/meter/get-payment-type → paymentType（free/paid…）。失败返回空串。 */export async function fetchWorkbuddyPaymentType(
   token: string,
   realm: 'cn' | 'global',
   uid: string,
@@ -961,6 +1024,8 @@ export async function growthCall(
     'X-Domain': realm === 'global' ? 'workbuddy.ai' : 'codebuddy.cn',
     'User-Agent': 'Go-http-client/2.0',
   }
+  // growth 域（连登/猫猫旅行/盲盒/成长任务）同样属第一方来源，官方全量发客户端身份头组。
+  injectWorkbuddyClientIdentity(headers, realm)
   if (opts?.extraHeaders) Object.assign(headers, opts.extraHeaders)
   const method = opts?.method || (opts?.body !== undefined ? 'POST' : 'GET')
   const body = method === 'GET' ? undefined : JSON.stringify(opts?.body ?? {})

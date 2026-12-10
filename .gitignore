@@ -30,3 +30,8 @@ __pycache__/
 .env.*
 # Local probe secrets (deepseek account) - never commit
 .secrets/
+
+# 项目临时产物：任务结束即清，允许整目录删除
+_scratch/
+# 可复用脚本与经验：默认不版本化；需要版本化时把下面这行删掉
+_reuse/

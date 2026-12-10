@@ -635,6 +635,11 @@ export interface CreateRemoteSessionOptions {
   maxQueryChars?: number
   /** 诊断：把 effort / max / query 长度等结果写回调用方（见 RemoteSessionTrace） */
   trace?: RemoteSessionTrace
+  /**
+   * 客户端 `high` 档是否顶到上游最强档（默认 `true` = 既有行为）。
+   * 见 `Provider.traeEffortHighAsMax`；与 SOLO 路径共用同一份映射语义。
+   */
+  effortHighAsMax?: boolean
 }
 
 /**
@@ -829,7 +834,12 @@ export async function createRemoteSession(
   // 思考强度：只有 custom_model 存在时才可能生效（= 只有 manual + Remote）。
   let appliedEffort: TraeEffortLevel | '' = ''
   if (initialMessage['custom_model'] && typeof initialMessage['custom_model'] === 'object') {
-    const [effortModel, effortLevel] = applyReasoningEffort(initialMessage['custom_model'] as Record<string, any>, opts.requestBody)
+    const [effortModel, effortLevel] = applyReasoningEffort(
+      initialMessage['custom_model'] as Record<string, any>,
+      opts.requestBody,
+      // 档位映射口径由提供商决定（`high` 是否顶到最强档），与 SOLO 路径共用同一份语义。
+      { highAsMax: opts.effortHighAsMax !== false }
+    )
     initialMessage['custom_model'] = effortModel
     appliedEffort = effortLevel
   }

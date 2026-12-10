@@ -21,6 +21,7 @@ import {
   WORKBUDDY_CLIENT_VERSION,
   WORKBUDDY_CLIENT_VERSION_CN,
   WORKBUDDY_CLI_VERSION,
+  injectWorkbuddyClientIdentity,
   buildWorkbuddyUserAgent,
   workbuddyAcceptLanguage,
   workbuddyChatAccept,
@@ -811,6 +812,26 @@ describe('WorkBuddy 归属头与身份头注入 injectWorkbuddyChatHeaders', () 
     expect(headers['X-Requested-With']).toBe('XMLHttpRequest')
   })
 
+  it('注入客户端身份头组 X-Client-Version / Platform / Product（桌面端 5.11.3 起）', () => {
+    const cn: Record<string, string> = {}
+    injectWorkbuddyChatHeaders(cn, dummyToken, 'cn')
+    expect(cn['X-Client-Version']).toBe(WORKBUDDY_CLIENT_VERSION_CN)
+    // 平台取设备指纹（macOS arm64），不是 Workers 真实平台
+    expect(cn['X-Client-Platform']).toBe('macos')
+    expect(cn['X-Client-Product']).toBe('WorkBuddy')
+
+    const gl: Record<string, string> = {}
+    injectWorkbuddyChatHeaders(gl, dummyToken, 'global')
+    expect(gl['X-Client-Product']).toBe('workbuddy-ai')
+  })
+
+  it('X-Client-* 不覆盖调用方已有取值（官方「尚未设置时才写」）', () => {
+    const headers: Record<string, string> = { 'X-Client-Product': 'mp-weixin' }
+    injectWorkbuddyClientIdentity(headers, 'cn')
+    expect(headers['X-Client-Product']).toBe('mp-weixin')
+    expect(headers['X-Client-Version']).toBe(WORKBUDDY_CLIENT_VERSION_CN)
+  })
+
   it('Accept-Language 按 realm 切（cn zh-CN / global en-US，D5）', () => {
     const cn: Record<string, string> = {}
     injectWorkbuddyChatHeaders(cn, dummyToken, 'cn')
@@ -1365,8 +1386,16 @@ describe('内容拦截防火墙文案（移植 workbuddy2api contentBlockedClien
 
 describe('buildWorkbuddyUserAgent / workbuddyAcceptLanguage / workbuddyChatAccept 纯函数', () => {
   it('buildWorkbuddyUserAgent 三段式形态与 realm 平台段', () => {
-    expect(buildWorkbuddyUserAgent('cn')).toBe('WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0')
-    expect(buildWorkbuddyUserAgent('global')).toBe('WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0')
+    // 2026-12-10 起跟到桌面端 5.12.3 / 内置 CLI 2.181.0（两域同版）
+    expect(buildWorkbuddyUserAgent('cn')).toBe('WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0')
+    expect(buildWorkbuddyUserAgent('global')).toBe('WorkBuddy/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0')
+  })
+
+  it('版本段成对取自同一桌面端安装包（不混用 npm 独立 CLI 版本）', () => {
+    // 官方 5.12.3 安装包内置 CLI 2.181.0；换成 npm 更新的 2.184.0 会凑出官方不存在的组合
+    expect(WORKBUDDY_CLIENT_VERSION_CN).toBe('5.12.3')
+    expect(WORKBUDDY_CLIENT_VERSION).toBe('5.12.3')
+    expect(WORKBUDDY_CLI_VERSION).toBe('2.181.0')
   })
 
   it('workbuddyAcceptLanguage 按 realm 切', () => {

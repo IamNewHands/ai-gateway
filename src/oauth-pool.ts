@@ -173,6 +173,35 @@ function touchRuntimeStats(providerId: string, uid: string, seedSuccessCount = 0
 /** 仅供测试：清空挑选运行态（lastUsed / 成功率统计内存缓存）。 */
 export function __resetOauthPoolRuntimeForTests(): void {
   pickRuntime.clear()
+  refreshFlights.clear()
+}
+
+/**
+ * per-uid 刷新单飞表（2026-12-10）。
+ *
+ * ## 为什么必须有它（refresh_token 轮换被并发打断）
+ *
+ * WorkBuddy 的 refresh 是**真实的凭据轮换**：上游每换一次就把旧 refresh_token 作废。
+ * 若同一账号被并发刷新两次（请求热路径 401 兜底 + Cron 保活 + 签到临期刷新可能同时命中），
+ * 两次都用同一枚旧 RT 打上游：先到的拿到新 RT，后到的拿 `12153 invalid_grant`；
+ * 更糟的是两次写回顺序不定，后写的可能把**已轮换的旧 RT** 覆盖回 KV，
+ * 此后该账号刷新恒失败 → 只能重新登录。
+ *
+ * 两阶段提交（见 refreshOauthPoolAccount）只能保证「不覆盖别人的写入」，
+ * 挡不住「同一个账号被刷新两次」——那要靠这里的单飞：同 uid 并发调用合并成一次上游请求，
+ * 所有等待者共享同一个结果（含失败原因）。
+ *
+ * ⚠️ 局限（诚实标注）：本表是 isolate 内存态，只能合并**同一 isolate** 内的并发。
+ * 跨 isolate（Cloudflare 会并行起多个实例）仍可能并发刷新同一账号。故 cron 侧另做了
+ * 「偶数整点单条 cron 驱动」的收敛（见 index.ts 的 scheduled），把跨 isolate 的
+ * 重复刷新窗口从「每小时两次」降到「每 2 小时一次」。
+ */
+const refreshFlights = new Map<string, Promise<PoolRefreshOutcome>>()
+
+/** 一次池账号刷新的结果：成功给 account，失败给结构化原因（供每个等待者各自透出）。 */
+interface PoolRefreshOutcome {
+  account: OAuthPoolAccount | null
+  failure?: TokenRefreshFailure
 }
 
 /** 防惊群窗口：同一账号在该窗口内不重复被选中（对齐 workbuddy2api minPickGap = 100ms）。 */
@@ -574,6 +603,14 @@ export interface PickOauthOptions {
    * 第二参传入账号对象（供调用方按 token realm 取不同在途档，对齐 workbuddy2api 2680f4c）。
    */
   isInFlightFull?: (uid: string, account?: OAuthPoolAccount) => boolean
+  /**
+   * 风控波暂停过滤（2026-12-10）：返回 true 表示该账号所属域正处于风控波暂停、应跳过。
+   *
+   * 由调用方注入（风控波状态在 workbuddy-restriction-wave.ts，避免 oauth-pool 反向依赖）。
+   * 语义是「这批号暂时别用」，**不是**「这些号坏了」——不写 enabled/disabled，
+   * 暂停到期自动恢复。见 workbuddy-restriction-wave.ts 文件头。
+   */
+  isRestrictionPaused?: (uid: string, account?: OAuthPoolAccount) => boolean
 }
 
 /**
@@ -601,14 +638,18 @@ export async function pickOauthAccount(
   if (preferUid) {
     const preferred = pool.find((a) => a.uid === preferUid && !tried.has(a.uid) && isOauthAccountHealthy(a, now, reqModel))
     // 在途占满的号也不采用（对齐源实现：Acquire 失败会换号）
-    if (preferred && !opts?.isInFlightFull?.(preferred.uid, preferred)) chosen = preferred
+    if (preferred && !opts?.isInFlightFull?.(preferred.uid, preferred) && !opts?.isRestrictionPaused?.(preferred.uid, preferred)) {
+      chosen = preferred
+    }
   }
 
   if (!chosen) {
     let candidates = pool.filter((a) =>
       !tried.has(a.uid) &&
       isOauthAccountHealthy(a, now, reqModel) &&
-      !opts?.isInFlightFull?.(a.uid, a)
+      !opts?.isInFlightFull?.(a.uid, a) &&
+      // 风控波暂停：该域被判定为风控波时，其余号一律不参与挑号（防连坐）
+      !opts?.isRestrictionPaused?.(a.uid, a)
     )
     if (candidates.length > 0) {
       // 过期成本条目真删（移植 dcc4918：Map 只增不减会 per-isolate 泄漏；
@@ -801,6 +842,14 @@ function pickEarliestCoolingFallback(
  * 现改为两阶段：刷新阶段不持有快照，提交阶段**重新读池**，只按 uid 打 token/updatedAt 补丁。
  * 覆盖窗口从「整个刷新过程」压到「一次 KV get→put」（毫秒级）。
  * 同款修法见 oauth.ts refreshAllBrowserPoolTokens（两阶段提交注释）。
+ *
+ * ## 单飞（2026-12-10，轮换被并发打断修复）
+ *
+ * 两阶段提交只防「覆盖别人的写入」，防不住「同一账号被刷新两次」——两次都拿同一枚旧 RT
+ * 打上游，先到的换到新 RT，后到的拿 12153 invalid_grant，且写回顺序不定可能把已轮换的
+ * 旧 RT 写回去。故同 `providerId:uid` 的并发调用在这里合并成一次上游请求，
+ * 等待者共享同一结果（失败原因各自透出，互不影响文案）。
+ * 见模块顶部 refreshFlights 的局限说明（跨 isolate 仍需 cron 侧收敛）。
  */
 export async function refreshOauthPoolAccount(
   env: Env,
@@ -809,16 +858,41 @@ export async function refreshOauthPoolAccount(
   cfg: OAuthDeviceConfig,
   opts?: { onFailure?: (f: TokenRefreshFailure) => void }
 ): Promise<OAuthPoolAccount | null> {
+  const flightKey = runtimeKey(providerId, uid)
+  const existing = refreshFlights.get(flightKey)
+  if (existing) {
+    // 搭同一班机：等它的结果，但把失败原因交给本次调用方自己的 onFailure
+    const out = await existing
+    if (out.failure) opts?.onFailure?.(out.failure)
+    return out.account
+  }
+  const task = doRefreshOauthPoolAccount(env, providerId, uid, cfg).finally(() => {
+    // 只删自己那班（防极端情况下被后来的航班覆盖后误删）
+    if (refreshFlights.get(flightKey) === task) refreshFlights.delete(flightKey)
+  })
+  refreshFlights.set(flightKey, task)
+  const out = await task
+  if (out.failure) opts?.onFailure?.(out.failure)
+  return out.account
+}
+
+/**
+ * 单飞的实际执行体：读池 → 上游刷新 → 两阶段提交写回。
+ * 失败时返回 `{ account: null, failure }`，由 refreshOauthPoolAccount 分发给每个等待者。
+ */
+async function doRefreshOauthPoolAccount(
+  env: Env,
+  providerId: string,
+  uid: string,
+  cfg: OAuthDeviceConfig
+): Promise<PoolRefreshOutcome> {
   // 读池只为拿该账号的当前 token 去刷新；**不**把它当作写回依据
   const pool = await readOauthPool(env, providerId)
   const acc = pool.find((a) => a.uid === uid)
-  if (!acc || !acc.token?.refresh_token) return null
+  if (!acc || !acc.token?.refresh_token) return { account: null }
   const out: { failure?: TokenRefreshFailure } = {}
   const fresh = await refreshBrowserTokenState(env, providerId, cfg, acc.token, out)
-  if (!fresh) {
-    if (out.failure) opts?.onFailure?.(out.failure)
-    return null
-  }
+  if (!fresh) return { account: null, failure: out.failure }
   const now = Date.now()
 
   // 提交阶段：重读最新池，只给本账号打补丁。读失败/坏数据时**放弃写回**——
@@ -836,13 +910,13 @@ export async function refreshOauthPoolAccount(
       break
     }
     // 账号在刷新期间被删除/换号：不复活它，返回刷新结果供调用方本轮继续用
-    if (!merged) return { ...acc, token: fresh, updatedAt: now }
+    if (!merged) return { account: { ...acc, token: fresh, updatedAt: now } }
     await writeOauthPool(env, providerId, parsed as OAuthPool)
   } catch {
     // 写回失败：内存里仍返回新 token，本轮请求可用；下一轮会再次刷新
-    return { ...acc, token: fresh, updatedAt: now }
+    return { account: { ...acc, token: fresh, updatedAt: now } }
   }
-  return merged
+  return { account: merged }
 }
 
 /** 冷却账号至 now+ms（清零 errCount 与模型级限流痕迹）。 */

@@ -2,7 +2,7 @@
  * upstream.ts — SOLO 上游 HTTP 客户端（移植自 traework2api/internal/upstream/client.go + headers.go）。
  * llm_utils_chat / get_detail_param / ExchangeToken / checkin_credits / ide_user_ent_usage + 错误分类。
  */
-import { TRAE_CHAT_CONNECT_TIMEOUT_MS, TRAE_CONSTANTS, TRAE_UA, TRAE_WORK_CONSTANTS, TRAE_WORK_UA } from './constants'
+import { TRAE_CHAT_CONNECT_TIMEOUT_MS, TRAE_CONSTANTS, TRAE_SOLO_FUNCTIONS, TRAE_UA, TRAE_WORK_CONSTANTS, TRAE_WORK_UA, resolveSoloFunction, soloFunctionNeedsHeader } from './constants'
 import { prepareBody } from './payload'
 import type { TraeAccount, TraeCreditsSnapshot, TraeEntPackInfo, TraeEntUsageDetails, TraeErrKind, TraeModelInfo } from './types'
 
@@ -99,7 +99,22 @@ export function normalizeExpiresAt(v: number): number {
 
 // ===== 请求头（headers.go） =====
 
-export function soloHeaders(account: TraeAccount, stream: boolean): Record<string, string> {
+/**
+ * 请求头可选项。
+ *
+ * `soloFunction`：函数作用域。**只有非默认作用域**才补 `X-Ide-Function` /
+ * `X-App-Function`（见 constants.ts 的 `soloFunctionNeedsHeader`）——默认作用域一个头都不加，
+ * 保证「未配置 = 与改动前逐字节一致」。
+ */
+export interface SoloHeaderOptions {
+  soloFunction?: string
+}
+
+export function soloHeaders(
+  account: TraeAccount,
+  stream: boolean,
+  opts?: SoloHeaderOptions
+): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: stream ? 'text/event-stream' : 'application/json',
@@ -139,6 +154,15 @@ export function soloHeaders(account: TraeAccount, stream: boolean): Record<strin
   if (account.uid) h['X-Uid'] = account.uid
   if (account.machineId) h['X-Machine-Id'] = account.machineId
   if (account.deviceId) h['X-Device-Id'] = account.deviceId
+
+  // 函数作用域头：与请求体的 `function` 同值（源侧 `build_traecode_headers` 同款，
+  // 两个头都要写 —— 客户端确实是成对发的，只写一个可能被当成不一致）。
+  // 默认作用域刻意不写（保持改动前的字节序列）。
+  const fn = resolveSoloFunction(opts?.soloFunction)
+  if (soloFunctionNeedsHeader(fn)) {
+    h['X-App-Function'] = fn
+    h['X-Ide-Function'] = fn
+  }
   return h
 }
 
@@ -452,13 +476,28 @@ export async function getUserInfo(account: TraeAccount): Promise<{ uid: string; 
 
 // ===== 模型 =====
 
-/** 拉 SOLO 模型表（get_detail_param，32 配置）。 */
-export async function fetchTraeModels(account: TraeAccount): Promise<TraeModelInfo[]> {
+/**
+ * 拉 SOLO 模型表（get_detail_param）。
+ *
+ * ## 为什么现在要传 function（而不是固定 solo_work_lite）
+ *
+ * `get_detail_param` 的目录**按 function 隔离**：同一个 `config_name` 可能只在某一个
+ * 作用域里存在（源侧实测 `kimi-k3` / `kimi-k2.7-code` / doubao 系在 `chat_v3` 池里
+ * 直接 4001，而 `solo_work_lite` 有）。把目录固定读一个作用域，再拿它去给另一个作用域
+ * 的请求挑模型，就会出现「模型列表里明明有，调用却 4001」。
+ *
+ * 默认值仍是 `solo_work_lite`，所以未配置的部署行为不变。
+ */
+export async function fetchTraeModels(
+  account: TraeAccount,
+  opts?: { soloFunction?: string }
+): Promise<TraeModelInfo[]> {
+  const fn = resolveSoloFunction(opts?.soloFunction)
   const data = await doJson(
     TRAE_CONSTANTS.AgentHost + TRAE_CONSTANTS.EpModels,
-    soloHeaders(account, false),
+    soloHeaders(account, false, { soloFunction: opts?.soloFunction }),
     {
-      function: TRAE_CONSTANTS.Function,
+      function: fn,
       config_names: null,
       need_prompt: false,
       current_config_info: null,
@@ -479,6 +518,8 @@ export async function fetchTraeModels(account: TraeAccount): Promise<TraeModelIn
       name: cfg?.display_config?.display_name || '',
       contextWindow: Number(cfg?.max_input_tokens) || 0,
       maxTokens: Number(cfg?.max_output_tokens) || 0,
+      endpoint: fn,
+      endpoints: [fn],
     })
   }
   if (out.length === 0) {
@@ -488,6 +529,54 @@ export async function fetchTraeModels(account: TraeAccount): Promise<TraeModelIn
     return out
   }
   return out
+}
+
+/**
+ * 拉**多个** function 作用域的目录并合并成一张表（去重 + 记录来源）。
+ *
+ * ## 为什么值得多打几次上游
+ *
+ * 三个作用域的目录互不包含（实测：`kimi-k3` 只在 SOLO 系、doubao 系只在 `solo_work_lite`、
+ * `chat_v3` 独占几个 ai-region 模型）。只读一个作用域时，面板上「模型列表」会缺掉另外两个
+ * 作用域的独占模型 —— 用户看到的是「客户端明明有这个模型，网关列表里没有」。
+ *
+ * ## 失败语义
+ *
+ * 单个作用域失败**不让整体失败**：只要有一个作用域返回了非空目录就返回它（把「能拉的都拉到」
+ * 排在「全有或全无」前面）。全部失败才抛错，让 admin 侧按既有逻辑负缓存/回退静态表。
+ */
+export async function fetchTraeModelsForFunctions(
+  account: TraeAccount,
+  functions: readonly string[] = TRAE_SOLO_FUNCTIONS
+): Promise<TraeModelInfo[]> {
+  const merged = new Map<string, TraeModelInfo>()
+  let lastErr: Error | null = null
+  let anyOk = false
+  for (const fn of functions) {
+    try {
+      const list = await fetchTraeModels(account, { soloFunction: fn })
+      anyOk = true
+      for (const mi of list) {
+        const existing = merged.get(mi.id)
+        if (!existing) {
+          merged.set(mi.id, { ...mi, endpoint: fn, endpoints: [fn] })
+          continue
+        }
+        // 同一模型被多个作用域声明：保留先到的（顺序即优先级，默认 solo_work_lite 优先，
+        // 与「未配置时走的正是它」一致），只补 endpoints 列表。
+        const eps = existing.endpoints ?? (existing.endpoint ? [existing.endpoint] : [])
+        if (!eps.includes(fn)) eps.push(fn)
+        existing.endpoints = eps
+      }
+    } catch (e) {
+      lastErr = e as Error
+    }
+  }
+  if (merged.size === 0) {
+    if (!anyOk && lastErr) throw lastErr
+    return []
+  }
+  return [...merged.values()]
 }
 
 // ===== 签到 / 积分（api.trae.cn） =====
@@ -708,6 +797,19 @@ export interface TraeConnectTiming {
 }
 
 /**
+ * `chatStream` 的可选项（全部可选；不传 = 与改动前逐字节一致）。
+ *
+ * `soloFunction`：函数作用域（请求体 `function` + `X-Ide-Function`/`X-App-Function`）。
+ * `sessionId`：会话/账单键；不传由 `prepareBody` 现生成一个 UUID。
+ * `modelName`：目录 raw model 名，仅在不同于 `config_name` 时才写入。
+ */
+export interface ChatStreamOptions {
+  soloFunction?: string
+  sessionId?: string
+  modelName?: string
+}
+
+/**
  * 发 llm_utils_chat 请求（body 为已改写对象，内部再 prepareBody 序列化）。
  * 非 2xx 时抛带 kind/status/msg 的错误；成功返回 Response（stream=true 时为 SSE 流）。
  *
@@ -718,9 +820,14 @@ export async function chatStream(
   account: TraeAccount,
   bodyObj: Record<string, any>,
   timing?: TraeConnectTiming,
-  connectTimeoutMs: number = TRAE_CHAT_CONNECT_TIMEOUT_MS
+  connectTimeoutMs: number = TRAE_CHAT_CONNECT_TIMEOUT_MS,
+  opts?: ChatStreamOptions
 ): Promise<Response> {
-  const payload = prepareBody(JSON.stringify(bodyObj))
+  const payload = prepareBody(JSON.stringify(bodyObj), {
+    soloFunction: opts?.soloFunction,
+    sessionId: opts?.sessionId,
+    modelName: opts?.modelName,
+  })
   // 流式响应不能设总超时：思考模型（glm-5.2/DeepSeek-V4-Pro 等）可能思考数十秒
   // 才出首字节，AbortSignal.timeout(30s) 会从 fetch 开始计时、在思考期间把整个流
   // 掐断（用户实测思考 ~25s 后输出被截断）。只对"建立连接 + 响应头"设超时，
@@ -738,7 +845,7 @@ export async function chatStream(
   try {
     response = await fetch(TRAE_CONSTANTS.AgentHost + TRAE_CONSTANTS.EpChat, {
       method: 'POST',
-      headers: soloHeaders(account, true),
+      headers: soloHeaders(account, true, { soloFunction: opts?.soloFunction }),
       body: payload,
       signal: controller.signal,
     })

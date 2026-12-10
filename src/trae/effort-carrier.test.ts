@@ -55,6 +55,9 @@ describe('__trae_effort 载体：绝不进入 SOLO 上游请求体', () => {
     expect(parsed.function).toBe('solo_work_lite')
     expect(parsed.config_name).toBe('glm-5.2')
     expect('__trae_effort' in parsed).toBe(false)
+    // session_id / request_id 是本次**有意**新增的字段（见 PrepareBodyOptions.sessionId），
+    // 它们不是载体泄漏；这里只钉住「载体不泄漏」这条不变量。
+    expect(parsed.session_id).toBe(parsed.request_id)
   })
 
   it('__budget 与 __trae_effort 同时存在时都被消费掉，不泄漏', () => {

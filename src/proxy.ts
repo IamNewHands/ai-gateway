@@ -110,6 +110,11 @@ import {
   resolveMaxInFlightGlobal,
 } from './workbuddy-inflight'
 import {
+  noteRestrictionWave,
+  isRestrictionWavePaused,
+  RESTRICTION_WAVE_PAUSE_MS,
+} from './workbuddy-restriction-wave'
+import {
   anthropicToOpenAI,
   openAIToAnthropic,
   createAnthropicSSEAccumulator,
@@ -291,7 +296,12 @@ function sanitizeText(s: string): string {
  * 不影响使用」的具体保证。
  */
 function rescueTraeReasoningEffort(provider: Provider, body: Record<string, unknown>): void {
-  if (provider.traeUpstreamEndpoint !== 'remote') return
+  // 两个触发条件：
+  //  - Remote 端点：档位写进 custom_model 的唯一通路；
+  //  - 开了 SOLO 提示词注入：Anthropic 入口会在本函数之后 `sanitizeUpstreamBody` 删掉
+  //    `reasoning_effort`（见 anthropic 分支），不在这里留一份，SOLO 注入就读不到档位。
+  // 其余情况（默认 SOLO + 未开注入）一个字节都不变。
+  if (provider.traeUpstreamEndpoint !== 'remote' && provider.traeThinkEffortPrompt !== true) return
   const carrier: Record<string, unknown> = {}
   for (const key of ['reasoning_effort', 'reasoningEffort', 'thinking_effort', 'reasoning', 'thinking']) {
     if (body[key] !== undefined) carrier[key] = body[key]
@@ -2817,16 +2827,32 @@ async function proxyOAuthRequestPooledCore(
     if (resolved.hit) stickyUid = resolved.uid
   }
 
+  // 风控波暂停状态（域 → 是否暂停）：本轮循环内复用，只在首轮读取一次
+  const wavePaused = new Map<'cn' | 'global', boolean>()
+
   for (let i = 0; i < MAX_OAUTH_ROTATE; i++) {
     // 挑号（三因子加权随机）+ 全冷却兜底：无健康账号时从冷却账号选最早到期者顶班
     //（对齐 workbuddy2api pickEarliestExpiry；禁用与余额耗尽号永不参与兜底）
     // 优先级：粘性命中号（仅首轮）> 面板手工指定 preferOauthUid（仅首轮）> 三因子加权
     // 在途占满的号被排除（对齐源实现 pick.go:63-65 inFlightFull）
     const preferUid = i === 0 ? (stickyUid || provider.preferOauthUid) : undefined
+    // 风控波暂停（2026-12-10）：该域被判定为风控波时，其余账号本轮一律不参与挑号。
+    // 在循环外先取一次状态（每次挑号都读 KV 会拖慢轮转）；暂停只影响挑号，
+    // 不写 enabled/disabled，到期自动恢复。
+    if (i === 0) {
+      const realms: Array<'cn' | 'global'> = ['cn', 'global']
+      for (const r of realms) {
+        try { wavePaused.set(r, await isRestrictionWavePaused(c.env, provider.id, r)) } catch { wavePaused.set(r, false) }
+      }
+    }
     const account = await pickOauthAccount(c.env, provider.id, tried, preferUid, {
       allowCoolingFallback: true,
       reqModel,
       isInFlightFull: isFull,
+      isRestrictionPaused: (uid, acc) => {
+        const r = resolveRealm(acc?.token?.access_token || '')
+        return wavePaused.get(r) === true
+      },
     })
     if (!account) break
     tried.add(account.uid)
@@ -2897,6 +2923,16 @@ async function proxyOAuthRequestPooledCore(
           await unbindSticky(c.env, provider.id, stickyKey)
           stickyUid = ''
         }
+        // 风控波统计（2026-12-10）：单次请求停轮转只挡住"一次请求撞遍全池"，
+        // 挡不住跨请求的连坐——上游判的是特征（出口 IP / 指纹），被盯上后同域其它号
+        // 会在随后几次请求里依次被判 11140。这里记一次命中，达到阈值即暂停该域其余号。
+        try {
+          const accRealm = resolveRealm(token)
+          const triggered = await noteRestrictionWave(c.env, provider.id, accRealm, account.uid)
+          if (triggered) {
+            console.warn(`[workbuddy-wave] provider=${provider.id} realm=${accRealm} 触发风控波暂停：${RESTRICTION_WAVE_PAUSE_MS / 60000} 分钟内不再挑该域其它账号`)
+          }
+        } catch { /* 统计失败不影响主流程 */ }
         throw new WorkbuddyClientError(response.status, respText)
       }
       await cooldownOauthAccount(c.env, provider.id, account.uid, cd.softMs, `upstream 403 (rotate, no disable)`)
@@ -3021,6 +3057,15 @@ async function proxyOAuthRequestPooledCore(
               await unbindSticky(c.env, provider.id, stickyKey)
               stickyUid = ''
             }
+            // 风控波统计（与上方 403 分支同一口径，两处入口都必须计数，
+            // 否则「有的 11140 走这里、有的走上面」会让窗口计数永远到不了阈值）
+            try {
+              const accRealm = resolveRealm(token)
+              const triggered = await noteRestrictionWave(c.env, provider.id, accRealm, account.uid)
+              if (triggered) {
+                console.warn(`[workbuddy-wave] provider=${provider.id} realm=${accRealm} 触发风控波暂停：${RESTRICTION_WAVE_PAUSE_MS / 60000} 分钟内不再挑该域其它账号`)
+              }
+            } catch { /* 统计失败不影响主流程 */ }
             throw new WorkbuddyClientError(response.status, text)
           } else {
             await cooldownOauthAccount(c.env, provider.id, account.uid, cd.softMs, 'account fault (14017)')

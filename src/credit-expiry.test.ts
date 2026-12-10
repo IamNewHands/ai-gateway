@@ -142,8 +142,9 @@ describe('summarizeExpiringAt：明细面板用的窗口内到期汇总', () => 
   const entry = (expireAt: number | null, remain: number): CreditExpiryEntry => ({ expireAt, remain })
 
   it('合计窗口内且有剩余的额度，并给出最早到期时刻与包数', () => {
-    const s = summarizeExpiringAt([entry(now + 5 * DAY, 30), entry(now + 2 * DAY, 70), entry(now + 1 * DAY, 1)], now)
-    expect(s).toEqual({ amount: 101, soonestAt: now + 1 * DAY, packs: 3 })
+    // 窗口 2026-12-10 起由 7 天收窄到 3 天，夹具必须落在 3 天以内
+    const s = summarizeExpiringAt([entry(now + 2 * DAY, 30), entry(now + 1 * DAY, 70), entry(now + 3600_000, 1)], now)
+    expect(s).toEqual({ amount: 101, soonestAt: now + 3600_000, packs: 3 })
   })
 
   it('与 soonestExpiringAt 同口径：窗口外 / 已过期 / 已用尽 / 长期 一律不计', () => {
@@ -154,14 +155,14 @@ describe('summarizeExpiringAt：明细面板用的窗口内到期汇总', () => 
         entry(now + DAY, 0),                            // 已用尽
         entry(null, 999),                               // 长期有效
         entry(0, 999),                                  // 未知
-        entry(now + 3 * DAY, 12),                       // 唯一计入
+        entry(now + 2 * DAY, 12),                       // 唯一计入
       ],
       now
     )
-    expect(s).toEqual({ amount: 12, soonestAt: now + 3 * DAY, packs: 1 })
+    expect(s).toEqual({ amount: 12, soonestAt: now + 2 * DAY, packs: 1 })
   })
 
-  it('边界包：正好 7 天后到期计入；空输入 → 全 0（面板据此显示空态）', () => {
+  it('边界包：正好落在窗口边界计入；空输入 → 全 0（面板据此显示空态）', () => {
     expect(summarizeExpiringAt([entry(now + CREDIT_EXPIRY_WINDOW_MS, 5)], now)).toEqual({
       amount: 5,
       soonestAt: now + CREDIT_EXPIRY_WINDOW_MS,

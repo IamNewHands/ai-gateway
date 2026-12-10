@@ -3,6 +3,7 @@ import type { Env, OAuthDeviceConfig, OAuthTokenState, DeviceFlowState } from '.
 import { startM365PKCE, submitM365PKCECallback, m365ROPC, refreshM365Token, getM365AccountInfos, maskEmail } from './m365/oauth'
 import { readHealth } from './m365/account-health'
 import { fetchQoderUserInfo } from './qoder/billing'
+import { injectWorkbuddyClientIdentity, workbuddyClientVersion, WORKBUDDY_CLI_VERSION } from './workbuddy-upstream'
 
 // ===== KV 读写 =====
 
@@ -292,6 +293,16 @@ function browserCommonHeaders(cfg: OAuthDeviceConfig, realm?: 'cn' | 'global'): 
     'X-Requested-With': 'XMLHttpRequest',
     ...cfg.extraHeaders,
   }
+  // 登录发起 / 轮询 / 刷新令牌这三类请求，官方由**桌面端后台服务**发出（不是内置 CLI），
+  // 因此带两段应用名形态的 UA 与客户端身份头组。此前这里完全没有 UA，出站落到
+  // Workers 运行时默认值（`Cloudflare-Workers` 一类），是最直白的「非官方客户端」特征。
+  const r = realm === 'global' ? 'global' : 'cn'
+  const product = r === 'global' ? 'workbuddy-ai' : 'WorkBuddy'
+  const ver = workbuddyClientVersion(r)
+  if (!headers['User-Agent']) {
+    headers['User-Agent'] = `${product}/${ver} ${product}/${ver} CLI/${WORKBUDDY_CLI_VERSION}`
+  }
+  injectWorkbuddyClientIdentity(headers, r)
   if (realm === 'global' && cfg.globalOrigin) {
     headers['Origin'] = cfg.globalOrigin
     headers['Referer'] = cfg.globalOrigin + '/'

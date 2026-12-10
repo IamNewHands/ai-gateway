@@ -1729,21 +1729,38 @@ export function parseWorkbuddyGlobalModels(
 /**
  * WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与 X-IDE-Version）。
  *
- * 取值对齐 hub wb_identity.py 的 5.8.4 桌面端抓包（国际版）与 2026-10-18 两区
- * 桌面端实跑（国内版 5.8.3）：
- *  - 国际版 `5.8.4`（`DESKTOP_VERSION_INTL`）
- *  - 国内版 `5.8.3`（`DESKTOP_VERSION_CN`）
+ * ## 2026-12-10 升到 5.12.3 / CLI 2.181.0（此前停在 5.8.3/5.8.4 + 2.161.0）
  *
- * 旧值 5.5.6 已明显落后：上游风控会按客户端版本形态判「非官方客户端」，
- * 送旧版本号是 403 / code 11140 的已知诱因之一。
+ * 依据：yreidev/workbuddy2api-panel `docs/official-client.md` 对两域 macOS arm64
+ * 稳定包（国内 `5.12.3.45538627` SHA-256 `e6a003b3…6712`、国际 `5.12.3.45607466`
+ * SHA-256 `21dfff2d…198e`，2026-12-04 静态解包）的比对结论：
+ *  - 两域桌面端均为 `5.12.3`，内置 CLI 均为 `2.181.0`；
+ *  - `applicationName` 仍分别为 `WorkBuddy`（CN）与 `workbuddy-ai`（Global）。
+ *
+ * 为什么必须跟版本：上游风控按客户端版本形态判「非官方客户端」，**送旧版本号是
+ * 403 / code 11140 的已知诱因之一**（本文件 1770 行同款记载）。本仓此前落后 4 个
+ * 大版本（5.8.3 → 5.12.3），属于持续暴露的风控面。
+ *
+ * ⚠️ 取值必须**成对**更新：UA 里 `CLI/<ver>` 只能用桌面端安装包内置的 CLI 版本，
+ * 不能换成 npm 上更新的独立 CLI 版本——那会凑出官方不存在的组合（5.12.3 的桌面端
+ * 不会带 npm 2.184.0 的 CLI）。
  */
-export const WORKBUDDY_CLIENT_VERSION = '5.8.4'
+export const WORKBUDDY_CLIENT_VERSION = '5.12.3'
 
-/** 国内版桌面端版本（X-IDE-Version / UA 首段与平台段）。 */
-export const WORKBUDDY_CLIENT_VERSION_CN = '5.8.3'
+/** 国内版桌面端版本（X-IDE-Version / UA 首段与平台段）。5.12.3 起两域同版。 */
+export const WORKBUDDY_CLIENT_VERSION_CN = '5.12.3'
 
-/** 出站 UA 中 `CLI/<ver>` 段的版本（客户端内置 CLI，两区同为 2.161.0）。 */
-export const WORKBUDDY_CLI_VERSION = '2.161.0'
+/** 出站 UA 中 `CLI/<ver>` 段的版本（桌面端内置 CLI，两区同为 2.181.0）。 */
+export const WORKBUDDY_CLI_VERSION = '2.181.0'
+
+/**
+ * 桌面端 `X-Client-Platform` 的取值。
+ *
+ * 官方 `client-identity.js` 把 `process.platform` 映射为小写平台名（`darwin` → `macos`）。
+ * 网关跑在 Cloudflare Workers（Linux），但设备指纹按 macOS arm64 构造，故这里必须与
+ * 设备指纹同源取 `macos`——取网关真实平台会与 UA/设备字段自相矛盾，反而是识别特征。
+ */
+export const WORKBUDDY_CLIENT_PLATFORM = 'macos'
 
 /** 按 realm 返回桌面端客户端版本（global 5.8.4 / cn 5.8.3）。 */
 export function workbuddyClientVersion(realm: 'cn' | 'global'): string {
@@ -1773,6 +1790,39 @@ export function buildWorkbuddyUserAgent(realm: 'cn' | 'global'): string {
   const version = workbuddyClientVersion(realm)
   const platform = realm === 'global' ? 'workbuddy-ai' : 'WorkBuddy'
   return `WorkBuddy/${version} ${platform}/${version} CLI/${WORKBUDDY_CLI_VERSION}`
+}
+
+/**
+ * 注入桌面端客户端身份头组 `X-Client-Version` / `X-Client-Platform` / `X-Client-Product`。
+ *
+ * ## 为什么需要（桌面端 5.11.3 起新增）
+ *
+ * 官方 5.11.x 新增 `app/main/client-identity.js` + 统一出站头注册表 `proxy-env2.js`，
+ * 对**第一方来源**的**所有**出站请求注入这组头，并由 `sidecar-manager.js` 经
+ * `CODEBUDDY_CUSTOM_HEADERS` 透传给内置 CLI 子进程。覆盖范围：
+ *  - 后台服务 `restOperations`：登录、刷新令牌、上报、外观、专家列表、模型目录；
+ *  - `AuthService` 自己的 axios：积分、企业用量、签到；
+ *  - 内置 CLI：对话、模型目录、联网搜索；
+ *  - 默认 axios：容量排队 `/v2/chat/queue/status` 与 `/cancel`。
+ *
+ * 不发这组头的请求在 5.11.x 之后是「非官方客户端」的识别特征，与送旧版本号同类。
+ *
+ * ## 取值规则（逐项对齐，不可自行发挥）
+ *
+ *  - `X-Client-Version` = 桌面端版本（不是 CLI 版本）；
+ *  - `X-Client-Platform` = `process.platform` 映射后的小写名（`darwin` → `macos`）。
+ *    网关按 macOS arm64 设备指纹构造，故固定 `macos`，**不取** Workers 的真实平台；
+ *  - `X-Client-Product` = `applicationName`（CN `WorkBuddy` / Global `workbuddy-ai`），
+ *    **不是** `productName`，也不是缺配置时的回退值 `workbuddy-desktop`。
+ *
+ * 只在该头尚未设置时写入（官方「仅在目标头尚未设置时不覆盖已有值」），
+ * 便于小程序/网页等其它身份来源保留自身取值。
+ */
+export function injectWorkbuddyClientIdentity(headers: Record<string, string>, realm: 'cn' | 'global'): void {
+  const product = realm === 'global' ? 'workbuddy-ai' : 'WorkBuddy'
+  if (!headers['X-Client-Version']) headers['X-Client-Version'] = workbuddyClientVersion(realm)
+  if (!headers['X-Client-Platform']) headers['X-Client-Platform'] = WORKBUDDY_CLIENT_PLATFORM
+  if (!headers['X-Client-Product']) headers['X-Client-Product'] = product
 }
 
 /**
@@ -1902,6 +1952,11 @@ export function injectWorkbuddyChatHeaders(
   headers['X-IDE-Version'] = workbuddyClientVersion(realm)
   headers['X-Private-Data'] = 'true'
   headers['X-Product'] = 'SaaS'
+  // 客户端身份头组（桌面端 5.11.3 起新增，官方 `client-identity.js` 统一注入）。
+  // 官方对**全部**第一方出站通道都发：后台服务（登录/刷新/上报/外观/专家列表/模型目录）、
+  // AuthService 的 axios（积分/签到）、内置 CLI 的对话/模型目录/联网搜索。
+  // 缺这组的请求在 5.11.x 之后是可识别的「非官方客户端」特征。
+  injectWorkbuddyClientIdentity(headers, realm)
 
   // 风控闸门头（D1）：官方客户端所有 API 请求必带，缺失可能被上游误判为非官方客户端。
   headers['X-CodeBuddy-Request'] = '1'

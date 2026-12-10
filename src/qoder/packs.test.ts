@@ -204,7 +204,9 @@ describe('与挑号口径对齐：面板与挑号看到的都是**最早那笔**
    * 面板显示「剩 9 天」（窗口外）、挑号也返回 null —— 而最早那 100 分其实 4 天后就作废了。
    * 下面两条断言分别锁住新行为与旧行为的差别。
    */
-  const now = Date.UTC(2026, 9, 25, 4, 0, 0) // 2026-10-25 12:00 CST（窗口右界 11-01 12:00）
+  // 2026-10-29 12:00 CST：最早那笔（11-01 10:06）落在 3 天窗口内（窗口右界 11-01 12:00）。
+  // 窗口 2026-12-10 由 7 天收窄到 3 天，故基准时刻后移，语义不变（锁"最早那笔进窗口"）。
+  const now = Date.UTC(2026, 9, 29, 4, 0, 0)
   const grants = [2, 3, 4, 5, 6, 7].map((d) => ({
     at: Date.UTC(2026, 9, d, 2, 6, 16),
     size: 100,
@@ -212,7 +214,7 @@ describe('与挑号口径对齐：面板与挑号看到的都是**最早那笔**
     expireAt: Date.UTC(2026, 10, d - 1, 2, 6, 16),
   }))
 
-  it('最早那笔进 7 天窗口 → 挑号拿到的是它（旧实现拿不到，整桶看最后一笔）', () => {
+  it('最早那笔进 3 天窗口 → 挑号拿到的是它（旧实现拿不到，整桶看最后一笔）', () => {
     const packs = buildQoderPacks({ baseQuota: { size: 0, used: 0, remain: 0 }, planExpiresAt: 0 }, grants)
     expect(soonestPackageExpiryAt(packs, now)).toBe(Date.UTC(2026, 10, 1, 2, 6, 16))
   })
@@ -226,16 +228,16 @@ describe('与挑号口径对齐：面板与挑号看到的都是**最早那笔**
 
   it('窗口内到期的金额只算真正到期的那几笔（旧形态会把整桶 600 都算成待救积分）', () => {
     const packs = buildQoderPacks({ baseQuota: { size: 0, used: 0, remain: 0 }, planExpiresAt: 0 }, grants)
-    const s = summarizeExpiringAt(packs.map(packageExpiryEntry), now, 7 * DAY_MS)
+    const s = summarizeExpiringAt(packs.map(packageExpiryEntry), now, 3 * DAY_MS)
     // 这一刻窗口右界 = 11-01 12:00 CST：只有 11-01 10:06 那笔在窗口内，其余 5 笔都在窗口外
     expect(s.amount).toBe(100)
     expect(s.packs).toBe(1)
     expect(s.soonestAt).toBe(Date.UTC(2026, 10, 1, 2, 6, 16))
-    // 对照：旧形态把整桶 600 都当成"7 天内会作废"，金额虚高 6 倍（且窗口还是错的）
+    // 对照：旧形态把整桶 600 都当成"窗口内会作废"，金额虚高 6 倍（且窗口还是错的）
     const legacy = summarizeExpiringAt(
       [{ name: QODER_PACK_ADDON, expireAt: formatCstWallClock(Date.UTC(2026, 10, 1, 2, 6, 16)), size: 600, used: 0 }].map(packageExpiryEntry),
       now,
-      7 * DAY_MS
+      3 * DAY_MS
     )
     expect(legacy.amount).toBe(600)
   })

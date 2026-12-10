@@ -277,8 +277,8 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
         accounts: [{
           ...acc('u1', 'ok', true, 500, 900),
           packages: [
-            pkg(3, 200, 100),        // 窗口内，剩 100 → 计入
-            pkg(6, 300, 250),        // 窗口内，剩 50 → 计入
+            pkg(2, 200, 100),        // 窗口内，剩 100 → 计入
+            pkg(2.5, 300, 250),      // 窗口内，剩 50 → 计入
             pkg(9, 800, 0),          // 窗口外 → 不计
             pkg(2, 400, 400),        // 已用尽 → 不计
             { name: '长期', expireAt: '', size: 999, used: 0 },  // 无到期时间 → 不计
@@ -289,16 +289,16 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
     getProvidersMock.mockResolvedValue([workbuddyProvider('wb_exp')])
 
     const d = await overview(env)
-    expect(d.expiring.windowDays).toBe(7)
+    expect(d.expiring.windowDays).toBe(3)
     expect(d.expiring.total).toBe(150)
     expect(d.expiring.channels).toHaveLength(1)
     expect(d.expiring.channels[0].key).toBe('workbuddy')
     expect(d.expiring.channels[0].label).toBe('WorkBuddy')
     expect(d.expiring.channels[0].amount).toBe(150)
     expect(d.expiring.channels[0].packs).toBe(2)
-    // 最早到期取窗口内那两条里更早的（3 天）
-    expect(d.expiring.channels[0].soonestAt).toBeGreaterThan(now + 2.5 * DAY)
-    expect(d.expiring.channels[0].soonestAt).toBeLessThan(now + 3.5 * DAY)
+    // 最早到期取窗口内那两条里更早的（2 天）
+    expect(d.expiring.channels[0].soonestAt).toBeGreaterThan(now + 1.5 * DAY)
+    expect(d.expiring.channels[0].soonestAt).toBeLessThan(now + 2.5 * DAY)
     expect(d.expiring.soonestAt).toBe(d.expiring.channels[0].soonestAt)
   })
 
@@ -312,7 +312,7 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
       'checkin:result:q_mix': JSON.stringify({
         providerId: 'q_mix', name: 'q_mix', realm: 'cn', success: true, reason: 'ok',
         message: '', todayCheckedIn: true, updatedAt: Date.now(),
-        accounts: [{ ...acc('q1', 'ok', true, 60, 160), packages: [pkg(4, 60, 0)] }],
+        accounts: [{ ...acc('q1', 'ok', true, 60, 160), packages: [pkg(2, 60, 0)] }],
       }),
     })
     getProvidersMock.mockResolvedValue([workbuddyProvider('wb_mix'), qoderProvider('q_mix')])
@@ -333,8 +333,8 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
         u_a: {
           credits: 100, workCredits: 20, disabled: false, until: 0, errCount: 0,
           packs: [
-            // SOLO 包 5 天后到期，剩 50
-            { name: 'SOLO', limit: 500, used: 450, rem: 50, isWork: false, expireAt: nowSec + 5 * 86400 },
+            // SOLO 包 2 天后到期，剩 50（窗口 2026-12-10 由 7 天收窄到 3 天）
+            { name: 'SOLO', limit: 500, used: 450, rem: 50, isWork: false, expireAt: nowSec + 2 * 86400 },
             // Work 包 1 天后到期，剩 20
             { name: 'Work', limit: 100, used: 80, rem: 20, isWork: true, expireAt: nowSec + 86400 },
             // 窗口外（30 天）不计
@@ -361,7 +361,7 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
         providerId: 'wb_pool', name: 'wb_pool', realm: 'cn', success: true, reason: 'ok',
         message: '', todayCheckedIn: true, updatedAt: Date.now(),
         accounts: [
-          { ...acc('u_cn', 'ok', true, 500, 900), packages: [pkg(6, 300, 100)] },        // 国内剩 200
+          { ...acc('u_cn', 'ok', true, 500, 900), packages: [pkg(2, 300, 100)] },        // 国内剩 200
           { ...acc('u_g', 'skipped_global', false, 80, 300), packages: [pkg(1, 200, 120)] }, // 国际版剩 80
         ],
       }),
@@ -369,7 +369,7 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
     getProvidersMock.mockResolvedValue([workbuddyProvider('wb_pool')])
 
     const d = await overview(env)
-    // 国际版先到期（1 天 < 6 天）→ 排前面
+    // 国际版先到期（1 天 < 2 天）→ 排前面
     expect(d.expiring.channels.map((c) => c.key)).toEqual(['workbuddy-global', 'workbuddy'])
     expect(d.expiring.channels[0].label).toBe('WorkBuddy 国际版')
     expect(d.expiring.channels[0].amount).toBe(80)
@@ -388,7 +388,7 @@ describe('handleAdminOverview：7 天内到期积分明细', () => {
     getProvidersMock.mockResolvedValue([workbuddyProvider('wb_none')])
 
     const d = await overview(env)
-    expect(d.expiring).toEqual({ windowDays: 7, total: 0, soonestAt: null, channels: [] })
+    expect(d.expiring).toEqual({ windowDays: 3, total: 0, soonestAt: null, channels: [] })
   })
 })
 
@@ -403,7 +403,7 @@ describe('handleAdminOverview：到期明细的数据时点（快照值不能装
         message: '', todayCheckedIn: true, updatedAt: fresh,
         accounts: [
           // 有 3 天内的待救包 → 参与，时点 = fresh
-          { ...acc('u_fresh', 'ok', true, 500, 900), updatedAt: fresh, packages: [pkg(3, 200, 100)] },
+          { ...acc('u_fresh', 'ok', true, 500, 900), updatedAt: fresh, packages: [pkg(2, 200, 100)] },
           // 陈旧账号，但它的包 30 天后才到期（不计入）→ 不能把整行标成「3 天前」
           { ...acc('u_stale', 'ok', true, 100, 200), updatedAt: stale, packages: [pkg(30, 100, 0)] },
         ],
@@ -425,7 +425,7 @@ describe('handleAdminOverview：到期明细的数据时点（快照值不能装
         providerId: 'wb_at2', name: 'wb_at2', realm: 'cn', success: true, reason: 'ok',
         message: '', todayCheckedIn: true, updatedAt: newer,
         accounts: [
-          { ...acc('u_a', 'ok', true, 50, 100), updatedAt: older, packages: [pkg(4, 50, 0)] },
+          { ...acc('u_a', 'ok', true, 50, 100), updatedAt: older, packages: [pkg(2, 50, 0)] },
           { ...acc('u_b', 'ok', true, 60, 100), updatedAt: newer, packages: [pkg(2, 60, 0)] },
         ],
       }),
@@ -534,7 +534,7 @@ describe('handleAdminOverview：到期明细与账号池同源（签到快照缺
   it('签到快照整份过期（KV 无该 key）→ 池里的到期包仍在明细里', async () => {
     const packagesAt = Date.now() - 2 * 60 * 60 * 1000
     const env = makeEnv({
-      'oauth:pool:wb_src2': JSON.stringify([poolAcc('u1', [pkg(3, 300, 100)], packagesAt)]),
+      'oauth:pool:wb_src2': JSON.stringify([poolAcc('u1', [pkg(2, 300, 100)], packagesAt)]),
     })
     getProvidersMock.mockResolvedValue([wbPoolProvider('wb_src2')])
 
@@ -548,7 +548,7 @@ describe('handleAdminOverview：到期明细与账号池同源（签到快照缺
 
   it('池与快照都有同一账号的同一个包 → 只计一次，不翻倍', async () => {
     const packagesAt = Date.now() - 10 * 60 * 1000
-    const one = pkg(5, 100, 0)
+    const one = pkg(2, 100, 0)
     const env = makeEnv({
       'checkin:result:wb_src3': JSON.stringify({
         providerId: 'wb_src3', name: 'wb_src3', realm: 'cn', success: true, reason: 'ok',
@@ -589,7 +589,7 @@ describe('handleAdminOverview：到期明细与账号池同源（签到快照缺
         message: '', todayCheckedIn: true, updatedAt: Date.now(),
         accounts: [acc('q1', 'ok', true, 60, 160)],
       }),
-      'qoder:pool:q_src5': JSON.stringify([poolAcc('q1', [pkg(4, 60, 0)], packagesAt)]),
+      'qoder:pool:q_src5': JSON.stringify([poolAcc('q1', [pkg(2, 60, 0)], packagesAt)]),
     })
     getProvidersMock.mockResolvedValue([qoderProvider('q_src5')])
 

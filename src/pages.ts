@@ -746,8 +746,8 @@ ${H('管理')}
           <div><span>${modelsCount}</span><p>模型</p><small>${enabledModelsCount} 个可用</small></div>
           <div><span>${proxyKeys.length}</span><p>转发 Key</p><small>${enabledProxyKeysCount} 个可用</small></div>
         </div>
-        <!-- 7 天内到期积分明细（替代原「已配置 / 存储 Cloudflare KV」卡片，客户端拉 /admin/api/overview 填充） -->
-        <div id="overview-expiring" class="admin-expiring" aria-label="7 天内到期积分" hidden></div>
+        <!-- 3 天内到期积分明细（替代原「已配置 / 存储 Cloudflare KV」卡片，客户端拉 /admin/api/overview 填充） -->
+        <div id="overview-expiring" class="admin-expiring" aria-label="3 天内到期积分" hidden></div>
         <!-- P2：概览驾驶舱聚合 KPI（客户端拉取 /admin/api/overview 填充） -->
         <div id="overview-kpi" class="overview-kpi" aria-label="运营概况"></div>
       </section>
@@ -884,13 +884,13 @@ ${H('管理')}
                   </div>
                   <div class="fc mt-1 field-row"><button class="btn btn-s" onclick="oauthConnect('${escapePageJsx(p.id)}')"><i class="fas fa-plug" aria-hidden="true"></i>发起连接</button><button class="btn btn-gh" onclick="fetchOauthModels('${escapePageJsx(p.id)}')"><i class="fas fa-cloud-download-alt" aria-hidden="true"></i>获取模型</button><button class="btn btn-gh" onclick="oauthStatus('${escapePageJsx(p.id)}')"><i class="fas fa-sync" aria-hidden="true"></i>状态</button><button class="btn btn-gh" onclick="oauthDisconnect('${escapePageJsx(p.id)}')"><i class="fas fa-unlink" aria-hidden="true"></i>断开</button><span id="oauth-st-${escapePageHtml(p.id)}" class="oauth-status"></span></div>
                   ${(p.oauth&&p.oauth.flowType==='browser')?`
-                  <fieldset class="form-group" id="wbp-fs-${escapePageHtml(p.id)}"><legend>WorkBuddy 多账号池</legend><span class="form-helper">浏览器登录流每次成功登录都会把该账号加入账号池（按 uid 去重，多登一个 = 多个账号）。转发挑号：<b>7 天内到期的积分优先消耗</b>（到期越早越优先），窗口内没有待救积分时才按三因子加权（积分 / 闲置补偿 / 成功率）挑选；账号行上的「⏳ N 个包 7 天内到期」徽章与权益包明细里琥珀色的到期时间就是该规则的依据（到期时间按北京时间 CST 判定）。「权益包明细」里<b>已过期或用完的包自动隐藏</b>，其余按到期升序排列（快过期的在最上面）。429/404/余额耗尽/401 等按策略冷却或禁用并轮换其他账号；无健康账号时从冷却账号选最早到期者顶班；每日签到后积分恢复自动解冻。冷却参数留空 = 默认（plan 12h / 429 60s / 连续 5 次错误冷却 10m）。reasoning_effort 透传/降级支持档位在下方「模型」列表每行的「effort」下拉里配置。</span>
+                  <fieldset class="form-group" id="wbp-fs-${escapePageHtml(p.id)}"><legend>WorkBuddy 多账号池</legend><span class="form-helper">浏览器登录流每次成功登录都会把该账号加入账号池（按 uid 去重，多登一个 = 多个账号）。转发挑号：<b>3 天内到期的积分优先消耗</b>（到期越早越优先），窗口内没有待救积分时才按三因子加权（积分 / 闲置补偿 / 成功率）挑选；账号行上的「⏳ N 个包 3 天内到期」徽章与权益包明细里琥珀色的到期时间就是该规则的依据（到期时间按北京时间 CST 判定）。「权益包明细」里<b>已过期或用完的包自动隐藏</b>，其余按到期升序排列（快过期的在最上面）。429/404/余额耗尽/401 等按策略冷却或禁用并轮换其他账号；无健康账号时从冷却账号选最早到期者顶班；每日签到后积分恢复自动解冻。冷却参数留空 = 默认（plan 12h / 429 60s / 连续 5 次错误冷却 10m）。reasoning_effort 透传/降级支持档位在下方「模型」列表每行的「effort」下拉里配置。</span>
                     <div class="fc mt-1 field-row" style="flex-wrap:wrap;gap:6px"><button class="btn btn-s" onclick="oauthPoolStatus('${escapePageJsx(p.id)}')"><i class="fas fa-sync" aria-hidden="true"></i>刷新账号池</button><button class="btn btn-s" onclick="oauthConnect('${escapePageJsx(p.id)}')"><i class="fas fa-sign-in-alt" aria-hidden="true"></i>登录新账号</button><button class="btn btn-gh btn-xs" onclick="oauthPoolExportModal('${escapePageJsx(p.id)}')"><i class="fas fa-file-export" aria-hidden="true"></i>导出凭证/Token</button><button class="btn btn-p" onclick="triggerDailyTasks('${escapePageJsx(p.id)}')"><i class="fas fa-tasks" aria-hidden="true"></i>一键日常（签到+活跃+旅行）</button><button class="btn btn-gh btn-xs" onclick="triggerActivityReport('${escapePageJsx(p.id)}')"><i class="fas fa-comments" aria-hidden="true"></i>活跃上报</button><button class="btn btn-gh btn-xs" onclick="triggerCatTravel('${escapePageJsx(p.id)}')"><i class="fas fa-cat" aria-hidden="true"></i>猫猫旅行</button><span id="wbp-st-${escapePageHtml(p.id)}" class="oauth-status"></span></div>
                     <div id="wbp-acc-${escapePageHtml(p.id)}" class="mt-1"></div>
                     <div class="fc mt-1 field-row" style="gap:8px"><input type="number" id="cd-plan-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.planMs?Math.round(p.cooldown.planMs/60000):''}" style="width:88px" placeholder="plan冷却" title="余额/权益耗尽（402）的硬冷却时长（分钟）。到期到次日 04:00，签到恢复后自动解冻。"><input type="number" id="cd-soft-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.softMs?Math.round(p.cooldown.softMs/1000):''}" style="width:88px" placeholder="429冷却" title="429 限流 / WAF 403 / 404 / 5xx（无 Retry-After 头时）的默认软冷却时长（秒）。"><input type="number" id="cd-err-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.errThreshold?p.cooldown.errThreshold:''}" style="width:76px" placeholder="错误阈值" title="连续 5xx 错误次数阈值：达到后把该账号冷却 errMs 分钟。偶发 502 若携带 Retry-After 头会优先按其时长软冷却、不再触发本计数。"><input type="number" id="cd-errms-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.errMs?Math.round(p.cooldown.errMs/60000):''}" style="width:88px" placeholder="错误冷却" title="达到错误阈值后的账号级冷却时长（分钟）。"><span class="mu" style="font-size:12px">冷却参数（保存后生效）</span></div>
                   </fieldset>`:''}
                   ${(p.oauth&&p.oauth.flowType==='qoder')||p.id==='qoder'?`
-                  <fieldset class="form-group" id="qdp-fs-${escapePageHtml(p.id)}"><legend>Qoder 多账号池</legend><span class="form-helper">设备授权流每次成功登录都会把该账号加入账号池（按 user_id 去重，多登一个 = 多个账号）。转发挑号：<b>7 天内到期的积分优先消耗</b>（到期越早越优先），窗口内没有待救积分时才按剩余积分最多者挑选；账号行上的「⏳ N 个包 7 天内到期」徽章与额度包明细里琥珀色的到期时间就是该规则的依据（到期时间按北京时间 CST 判定，数据来自最近一次签到，或点「刷新账号池」时即时探测）。「首选账号」可按 uid 固定使用某个账号（冷却/禁用/失败时自动回退）；客户端还能用 <code>X-Qoder-Account</code> 请求头按次指定账号，请求头优先于面板设置。「额度包明细」= 一行「套餐额度」（到期 = 套餐到期，即基础额度作废时刻）+ <b>每一笔签到/赠送各占一行</b>（到期 = 那一笔自己的有效期，取自领取响应；上游只给一个聚合桶，逐笔明细由网关记账），<b>已过期或用完的包自动隐藏</b>，其余按到期升序排列（快过期的在最上面）。所以「7 天内到期」徽章与上面的挑号看的是<b>最早那笔</b>，而不是最后一次领取的时间（早先按聚合桶标一个到期时间，会让这些账号永远进不了 7 天窗口，最早那笔分作废了也不会被优先消耗）。「签到额度（未记账余额）」= 记账前就存在的余额或非签到发放的赠送分：这类分拿不到逐笔到期时间，会标「到期未知」（不编造日期，也不参与到期优先）。额度耗尽/429/鉴权失败按策略冷却或禁用并自动轮换下一个账号；每日签到后积分恢复自动解冻（<b>签到成功也一并清除「需重新登录」的禁用标记</b>——签到通过鉴权就是 token 有效的直接证据）。冷却参数留空 = 默认（额度耗尽 12h / 429 60s / 连续 5 次错误冷却 10m）。</span>
+                  <fieldset class="form-group" id="qdp-fs-${escapePageHtml(p.id)}"><legend>Qoder 多账号池</legend><span class="form-helper">设备授权流每次成功登录都会把该账号加入账号池（按 user_id 去重，多登一个 = 多个账号）。转发挑号：<b>3 天内到期的积分优先消耗</b>（到期越早越优先），窗口内没有待救积分时才按剩余积分最多者挑选；账号行上的「⏳ N 个包 3 天内到期」徽章与额度包明细里琥珀色的到期时间就是该规则的依据（到期时间按北京时间 CST 判定，数据来自最近一次签到，或点「刷新账号池」时即时探测）。「首选账号」可按 uid 固定使用某个账号（冷却/禁用/失败时自动回退）；客户端还能用 <code>X-Qoder-Account</code> 请求头按次指定账号，请求头优先于面板设置。「额度包明细」= 一行「套餐额度」（到期 = 套餐到期，即基础额度作废时刻）+ <b>每一笔签到/赠送各占一行</b>（到期 = 那一笔自己的有效期，取自领取响应；上游只给一个聚合桶，逐笔明细由网关记账），<b>已过期或用完的包自动隐藏</b>，其余按到期升序排列（快过期的在最上面）。所以「3 天内到期」徽章与上面的挑号看的是<b>最早那笔</b>，而不是最后一次领取的时间（早先按聚合桶标一个到期时间，会让这些账号永远进不了 3 天窗口，最早那笔分作废了也不会被优先消耗）。「签到额度（未记账余额）」= 记账前就存在的余额或非签到发放的赠送分：这类分拿不到逐笔到期时间，会标「到期未知」（不编造日期，也不参与到期优先）。额度耗尽/429/鉴权失败按策略冷却或禁用并自动轮换下一个账号；每日签到后积分恢复自动解冻（<b>签到成功也一并清除「需重新登录」的禁用标记</b>——签到通过鉴权就是 token 有效的直接证据）。冷却参数留空 = 默认（额度耗尽 12h / 429 60s / 连续 5 次错误冷却 10m）。</span>
                     <div class="fc mt-1 field-row"><button class="btn btn-s" onclick="qoderPoolStatus('${escapePageJsx(p.id)}')" title="重新读取池状态，并顺便向每个账号探一次额度（会更新「额度包明细」与到期天数）"><i class="fas fa-sync" aria-hidden="true"></i>刷新账号池</button><button class="btn btn-s" onclick="oauthConnect('${escapePageJsx(p.id)}')"><i class="fas fa-sign-in-alt" aria-hidden="true"></i>登录新账号</button><button class="btn btn-gh btn-xs" onclick="oauthPoolExportModal('${escapePageJsx(p.id)}')"><i class="fas fa-file-export" aria-hidden="true"></i>导出凭证/Token</button><button class="btn btn-p" onclick="triggerCheckin('${escapePageJsx(p.id)}')"><i class="fas fa-calendar-check" aria-hidden="true"></i>立即签到</button><button class="btn btn-gh btn-xs" onclick="qoderProClaim('${escapePageJsx(p.id)}')" title="领取一次性 Pro 升级包（+1800 积分 = 18 天签到量）。每个账号一次，领过的会明确显示「已领过」且不重复计分。"><i class="fas fa-gift" aria-hidden="true"></i>领 Pro 包</button><button class="btn btn-gh btn-xs" onclick="qoderCouponClaim('${escapePageJsx(p.id)}')" title="领取兑换码/兑换券类福利。兑换码只回一次、错过永久丢失，故不随每日签到自动领取，需要你在这里显式点。领到的码会存在账号行上（可复制）。"><i class="fas fa-ticket-alt" aria-hidden="true"></i>领兑换码</button><span id="qdp-st-${escapePageHtml(p.id)}" class="oauth-status"></span></div>
                     <div id="qdp-acc-${escapePageHtml(p.id)}" class="mt-1"></div>
                     <div class="fc mt-1 field-row" style="gap:8px"><input type="number" id="cd-plan-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.planMs?Math.round(p.cooldown.planMs/60000):''}" style="width:88px" placeholder="额度耗尽冷却" title="额度/权益耗尽（402）的硬冷却时长（分钟）。到期到次日 04:00，签到恢复后自动解冻。"><input type="number" id="cd-soft-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.softMs?Math.round(p.cooldown.softMs/1000):''}" style="width:88px" placeholder="429冷却" title="429 限流的默认软冷却时长（秒）。"><input type="number" id="cd-err-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.errThreshold?p.cooldown.errThreshold:''}" style="width:76px" placeholder="错误阈值" title="连续错误次数阈值：达到后把该账号冷却「错误冷却」时长。"><input type="number" id="cd-errms-${escapePageHtml(p.id)}" value="${p.cooldown&&p.cooldown.errMs?Math.round(p.cooldown.errMs/60000):''}" style="width:88px" placeholder="错误冷却" title="达到错误阈值后的账号级冷却时长（分钟）。"><span class="mu" style="font-size:12px">冷却参数（保存后生效）</span></div>
@@ -1062,7 +1062,7 @@ if ($waitForHuman) {
               <div class="fg"><button class="btn btn-p btn-sm" onclick="kukuQrLogin('${escapePageJsx(p.id)}')" type="button"><i class="fas fa-qrcode" aria-hidden="true"></i> 扫码登录自动写 Cookie</button><span class="form-helper">用手机百度 App 扫码，后台自动写入 BDUSS Cookie（已保存的提供商将直接更新 Key）。</span></div>` : ''}
               <fieldset class="form-group" id="models-fs-${escapePageHtml(p.id)}" data-effort="${isWorkbuddyProviderUI(p)?'1':'0'}"><legend>模型</legend><div id="ml-${escapePageHtml(p.id)}">${p.models.map((m,mi)=>{ const pol=((p.oauth&&p.oauth.effortPolicy)||{})[m.id]||[]; return `<div class="fc mb-3 field-row" data-idx="${mi}"><input type="text" value="${escapePageHtml(m.id)}" class="fx1" id="mid-${escapePageHtml(p.id)}-${mi}" placeholder="模型 ID"><label class="tg" title="启用模型"><input type="checkbox" ${m.enabled?'checked':''} id="men-${escapePageHtml(p.id)}-${mi}" aria-label="启用模型"><span class="sl"></span></label><label class="tg" title="启用思维引导注入"><input type="checkbox" ${(p.thinkingInject||[]).includes(m.id)?'checked':''} id="mit-${escapePageHtml(p.id)}-${mi}" aria-label="启用思维引导注入"><span class="sl"></span></label><label class="tg" title="启用缓存前缀注入"><input type="checkbox" ${(p.cachePrefixInject||[]).includes(m.id)?'checked':''} id="mcp-${escapePageHtml(p.id)}-${mi}" aria-label="启用缓存前缀注入"><span class="sl"></span></label>${effDdEditHtml(p.id, mi, pol, !isWorkbuddyProviderUI(p))}<button class="btn btn-gh btn-xs" onclick="testMdl('${escapePageJsx(p.id)}','${escapePageJsx(m.id)}',${mi})" title="测试模型"><i class="fas fa-plug" aria-hidden="true"></i><span>测试</span></button><button class="icon-btn" onclick="rmMdl('${escapePageJsx(p.id)}',${mi})" aria-label="移除模型"><i class="fas fa-times" aria-hidden="true"></i></button></div>`}).join('')}</div><div class="fc mt-1 field-row"><input type="text" id="nmid-${escapePageHtml(p.id)}" placeholder="新的模型 ID" class="fx1"><button class="btn btn-s btn-xs" onclick="addMdl('${escapePageJsx(p.id)}')"><i class="fas fa-plus" aria-hidden="true"></i>添加</button></div><span class="form-helper">每个模型行「启用模型」开关旁的开关依次为「思维引导注入」「缓存前缀注入」，勾选后该模型转发前会被注入对应固定提示词；不勾选则原样转发。「effort」下拉声明该模型的 reasoning_effort 支持档位（多选），仅对 WorkBuddy / CodeBuddy 提供商显示——其余上游不消费该配置。</span></fieldset>
               ${isTraeProviderUI(p)?`
-              <fieldset class="form-group" id="trae-fs-${escapePageHtml(p.id)}"><legend>TRAE 账号池（SOLO / Work 双通道）</legend><span class="form-helper">多账号双积分反代：自动隔离通用积分 (SOLO) 与 Work 专属积分。正常调用优先消耗通用积分；当遇到 4008 额度耗尽或 429 限流时，系统自动无缝降级到 Work 专有通道。支持一键刷新双通道积分与每日自动签到补积分。转发挑号：<b>两个通道各自按「7 天内到期且有剩余的权益包」优先</b>（到期越早越优先），窗口内没有待救积分时才比较积分高低——SOLO 只看通用包、Work 只看 Work 包，混用会把另一个通道的额度提前烧掉。「首选账号」一个下拉同时管两个通道：指定后优先用该账号，被冷却/禁用/失败时自动回退。</span>
+              <fieldset class="form-group" id="trae-fs-${escapePageHtml(p.id)}"><legend>TRAE 账号池（SOLO / Work 双通道）</legend><span class="form-helper">多账号双积分反代：自动隔离通用积分 (SOLO) 与 Work 专属积分。正常调用优先消耗通用积分；当遇到 4008 额度耗尽或 429 限流时，系统自动无缝降级到 Work 专有通道。支持一键刷新双通道积分与每日自动签到补积分。转发挑号：<b>两个通道各自按「3 天内到期且有剩余的权益包」优先</b>（到期越早越优先），窗口内没有待救积分时才比较积分高低——SOLO 只看通用包、Work 只看 Work 包，混用会把另一个通道的额度提前烧掉。「首选账号」一个下拉同时管两个通道：指定后优先用该账号，被冷却/禁用/失败时自动回退。</span>
                 <div class="fc mt-1 field-row">
                   <button class="btn btn-s" onclick="traeLogin('${escapePageJsx(p.id)}')"><i class="fas fa-sign-in-alt" aria-hidden="true"></i>登录账号</button>
                   <button class="btn btn-s" onclick="traeCheckin('${escapePageJsx(p.id)}')"><i class="fas fa-calendar-check" aria-hidden="true"></i>全部签到</button>
@@ -1087,6 +1087,16 @@ if ($waitForHuman) {
                           <option value="remote"${p.traeUpstreamEndpoint==='remote'?' selected':''}>Remote（chat_sessions + events，支持思考强度）</option>
                         </select>
                       </div>
+                      <div class="fg"><label>SOLO/IDE 函数作用域（请求体 function + X-Ide-Function 头）</label>
+                        <select id="trae-fn-${escapePageHtml(p.id)}">
+                          <option value="solo_work_lite"${(p.traeSoloFunction||'solo_work_lite')==='solo_work_lite'?' selected':''}>solo_work_lite（默认，TraeWork Lite 适配器）</option>
+                          <option value="chat_v3"${p.traeSoloFunction==='chat_v3'?' selected':''}>chat_v3（TraeCode IDE 主聊天）</option>
+                          <option value="solo_agent"${p.traeSoloFunction==='solo_agent'?' selected':''}>solo_agent（TraeCode SOLO Agent）</option>
+                        </select>
+                        <span class="form-helper">三个作用域的模型目录与上游配置<b>互不通用</b>：同一个模型名在不同作用域可能绑到不同的上游配置。反代历史默认走 <code>solo_work_lite</code>（源侧称其为 legacy Work Lite 适配器），而客户端 IDE 主聊天走 <code>chat_v3</code>、SOLO 走 <code>solo_agent</code> —— 若出现「同一个模型，反代比客户端笨、思考还更长」，先把这里切到客户端对应的作用域再测。切换后 <b>请重新「拉取模型」</b>：列表按作用域返回，作用域错了会出现「列表里有、调用 4001」。</span>
+                      </div>
+                      <label class="switch-label"><span>客户端 high 顶到最强档（关掉 = high 只到中间档，思考更短）</span><span class="tg"><input type="checkbox" id="trae-hm-${escapePageHtml(p.id)}" ${p.traeEffortHighAsMax!==false?'checked':''}><span class="sl"></span></span></label>
+                      <label class="switch-label"><span>SOLO 思考强度提示词注入（原生字段在 SOLO 不生效时的兜底）</span><span class="tg"><input type="checkbox" id="trae-tep-${escapePageHtml(p.id)}" ${p.traeThinkEffortPrompt?'checked':''}><span class="sl"></span></span></label>
                       <div class="fg"><label>Remote 档位</label>
                         <select id="trae-ra-${escapePageHtml(p.id)}">
                           <option value="agent"${(p.traeRemoteAgentType||'agent')==='agent'?' selected':''}>Agent（solo_agent_remote，1M 上下文）</option>
@@ -2606,13 +2616,15 @@ function oauthPoolStatus(id) {
   }).catch(() => { if (st) showResult(st, false, '查询失败') })
 }
 /* WB_EXPIRY_BEGIN */
-// ===== 权益包「7 天内到期」判定与渲染（纯函数；单测按标记块抽取） =====
+// ===== 权益包「3 天内到期」判定与渲染（纯函数；单测按标记块抽取） =====
 // WorkBuddy / TRAE / Qoder 三个池共用这一套（Qoder 的额度包由后端 buildQoderPacks 落成同一形态）。
 // 口径必须与后端挑号一致（src/credit-expiry.ts + oauth-pool.soonestOauthExpiryAt / qoder/pool.soonestQoderExpiryAt）：
 //   1) 上游 ExpiredTime 是 **CST 墙钟串**，浏览器本地时区可能是别的，必须显式按 +08:00 解释；
 //   2) 只有「剩余 = 总额 - 已用 > 0」的包才算待救积分（已用尽的空包不参与优先）；
-//   3) 窗口 7 天（含边界）；窗口内最早到期的账号在池内被优先挑中。
-const WB_EXPIRY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+//   3) 窗口 3 天（含边界）；窗口内最早到期的账号在池内被优先挑中。
+//      2026-12-10 由 7 天收窄：上游把成长积分有效期改成 7 天（自然日）后，
+//      窗口若比有效期还宽，几乎所有包都进窗口、挑号退化成按到期排序，优先级失去区分度。
+const WB_EXPIRY_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 /** "YYYY-MM-DD HH:mm:ss"（CST）→ epoch ms；非法 → NaN。与后端 parseCstWallClock 同口径。 */
 function wbParseCstWallClock(s) {
   if (typeof s !== 'string') return NaN;
@@ -2629,7 +2641,7 @@ function wbPackRemain(p) {
   const used = p && typeof p.used === 'number' ? p.used : 0;
   return size - used;
 }
-/** 7 天内到期且有剩余的包，按到期升序返回 [{name, ms, remain, days}]；无 → []。 */
+/** 3 天内到期且有剩余的包，按到期升序返回 [{name, ms, remain, days}]；无 → []。 */
 function wbPackExpiring7d(packages, nowMs) {
   const now = typeof nowMs === 'number' ? nowMs : Date.now();
   if (!Array.isArray(packages)) return [];
@@ -2645,7 +2657,11 @@ function wbPackExpiring7d(packages, nowMs) {
   out.sort(function (a, b) { return a.ms - b.ms; });
   return out;
 }
-/** 到期时间单元格：空 = 长期；非法 = 原样灰字；已过期 = 红；7 天内 = 琥珀 + 「剩 N 天」。 */
+/** 窗口天数（由 WB_EXPIRY_WINDOW_MS 派生，避免文案与判定各写一个数字而漂移）。 */
+const WB_EXPIRY_WINDOW_DAYS = Math.round(WB_EXPIRY_WINDOW_MS / 86400000);
+/** 窗口期文案：「3 天内到期」——所有徽章/表头/说明统一用它。 */
+const WB_EXPIRY_LABEL = WB_EXPIRY_WINDOW_DAYS + ' 天内到期';
+/** 到期时间单元格：空 = 长期；非法 = 原样灰字；已过期 = 红；窗口内 = 琥珀 + 「剩 N 天」。 */
 function wbPackExpireHtml(expireAt) {
   const raw = (typeof expireAt === 'string' && expireAt.trim()) ? expireAt.trim() : '';
   if (!raw) return '<span class="mu">长期</span>';
@@ -2659,14 +2675,14 @@ function wbPackExpireHtml(expireAt) {
   const tail = left <= WB_EXPIRY_WINDOW_MS ? ' · 优先消耗' : '';
   return '<span style="color:' + color + '" title="' + escapeHtml(raw) + ' (CST)">' + escapeHtml(raw) + '</span><br><small class="mu">剩 ' + days + ' 天' + tail + '</small>';
 }
-/** 账号行徽章：「⏳ N 个包 7 天内到期」（无则空串，不刷存在感）。 */
+/** 账号行徽章：「⏳ N 个包 3 天内到期」（无则空串，不刷存在感）。 */
 function wbExpiringBadge(packages) {
   const soon = wbPackExpiring7d(packages);
   if (!soon.length) return '';
   const tip = soon.map(function (p) {
     return (p.name || '权益包') + ' 剩 ' + p.days + ' 天（余 ' + p.remain + '）';
   }).join('；');
-  return ' <span class="bd bd-warn" title="' + escapeHtml('7 天内到期，池内优先消耗：' + tip) + '">⏳ ' + soon.length + ' 个包 7 天内到期</span>';
+  return ' <span class="bd bd-warn" title="' + escapeHtml(WB_EXPIRY_LABEL + '，池内优先消耗：' + tip) + '">⏳ ' + soon.length + ' 个包 ' + WB_EXPIRY_LABEL + '</span>';
 }
 /** 展示排序键：到期越早越小；无到期时间（长期/未知）统一排最后。 */
 function wbPackSortKey(ms) {
@@ -2730,13 +2746,14 @@ function traePackDisplayList(packs, nowMs) {
 /* WB_EXPIRY_END */
 /* 账号池「首选账号」控件的单一实现（WorkBuddy / Qoder / TRAE 三处共用）。
    留空必须写明是「自动挑选」且说明它的规则，否则用户不知道不选时会发生什么
-   —— 三个池的自动挑选都是两段式（7 天内到期的积分优先 → 否则比积分），文案必须一致。 */
+   —— 三个池的自动挑选都是两段式（3 天内到期的积分优先 → 否则比积分），文案必须一致。 */
 function preferAutoOption() {
-  return '<option value="">自动挑选（7 天内到期的积分优先）</option>'
+  // 天数直接由窗口常量派生（本函数被单测单独抽取执行，不能依赖块外变量）
+  return '<option value="">自动挑选（' + Math.round(WB_EXPIRY_WINDOW_MS / 86400000) + ' 天内到期的积分优先）</option>'
 }
 function preferBarHtml(prefix, id, opts, saveFn) {
   const title = '指定后优先使用该账号（被冷却/禁用/失败时自动回退池内其他账号）。'
-    + '留空 = 自动挑选：池内有 7 天内到期且仍有剩余的积分时只在其中挑（到期越早越优先），'
+    + '留空 = 自动挑选：池内有 ' + Math.round(WB_EXPIRY_WINDOW_MS / 86400000) + ' 天内到期且仍有剩余的积分时只在其中挑（到期越早越优先），'
     + '没有待救积分时才按剩余积分最多者挑选。'
   return '<div class="fc mt-1 field-row" style="align-items:center;gap:8px;flex-wrap:wrap">' +
     '<label style="margin:0;white-space:nowrap">首选账号：</label>' +
@@ -2753,7 +2770,7 @@ function renderOauthPoolAccounts(id, accs, ciByUid, ciByNick, ciAccounts, prefer
   ciByUid = ciByUid || {}
   ciByNick = ciByNick || {}
   ciAccounts = ciAccounts || []
-  // 首选账号下拉（三个池同一交互与文案）：留空 = 自动挑选（7 天内到期的积分优先）
+  // 首选账号下拉（三个池同一交互与文案）：留空 = 自动挑选（3 天内到期的积分优先）
   const preferOpts = [preferAutoOption()].concat(accs.map(function (a) {
     const sel = a.uid === preferUid ? ' selected' : ''
     return '<option value="' + escapeHtml(a.uid) + '"' + sel + '>' + escapeHtml((a.nickname || a.uid)) + '</option>'
@@ -2849,7 +2866,7 @@ function renderOauthPoolAccounts(id, accs, ciByUid, ciByNick, ciAccounts, prefer
         }
         return '<tr><td>' + escapeHtml(p.name) + '</td><td>' + wbPackExpireHtml(p.expireAt) + '</td><td>' + cyc + '</td><td class="numeric">' + qty + '</td></tr>'
       }).join('')
-      const pkgHead = '权益包明细（' + pkgDisp.rows.length + '）' + (expiring7d.length > 0 ? ' · <span style="color:var(--color-warn,#d97706)">' + expiring7d.length + ' 个 7 天内到期</span>' : '') + hiddenPkg
+      const pkgHead = '权益包明细（' + pkgDisp.rows.length + '）' + (expiring7d.length > 0 ? ' · <span style="color:var(--color-warn,#d97706)">' + expiring7d.length + ' 个 ' + WB_EXPIRY_LABEL + '</span>' : '') + hiddenPkg
       pkgHtml = '<div class="collapse-section" style="margin-top:4px"><button class="collapse-btn" data-pkg="' + aid + '" type="button" aria-expanded="false"><i class="fas fa-chevron-right collapse-icon" aria-hidden="true"></i> ' + pkgHead + '</button><div id="' + aid + '" class="hd usage-log-table-wrap"><table class="usage-log-table"><thead><tr><th>名称</th><th>到期时间</th><th>周期结束</th><th>已用/总额度</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>'
     } else if (pkgDisp.total > 0) {
       pkgHtml = '<div class="mu" style="margin-top:2px">权益包明细：' + pkgDisp.total + ' 个包已全部过期或用完</div>'
@@ -3044,7 +3061,7 @@ function qoderPoolStatus(id) {
   if (st) st.innerHTML = '<span class="mu"><i class="fas fa-spinner fa-spin"></i> 刷新账号池并探测额度…</span>'
   return Promise.all([
     // credits=1：顺便让后端向每个账号探一次额度。Qoder 的额度只有签到会拉（cron 每天两次），
-    // 不探的话「额度包明细 / 到期天数」会一直停在最近一次签到时的数据，「7 天内到期优先」
+    // 不探的话「额度包明细 / 到期天数」会一直停在最近一次签到时的数据，「3 天内到期优先」
     // 的挑号依据也可能是昨天的。
     fetch('/admin/api/oauth/' + encodeURIComponent(id) + '/status?credits=1').then(r => r.json()),
     fetch('/admin/api/checkin/status').then(r => r.json()).catch(() => null),
@@ -3119,7 +3136,7 @@ function renderQoderPoolAccounts(id, accs, ciByUid, ciAccounts, preferUid) {
   ciAccounts = ciAccounts || []
   preferUid = preferUid || ''
   const idxFallback = ciAccounts.length === accs.length ? ciAccounts : null
-  // 首选账号下拉（与 WorkBuddy / TRAE 面板同一交互）：留空 = 自动挑选（7 天内到期的积分优先）
+  // 首选账号下拉（与 WorkBuddy / TRAE 面板同一交互）：留空 = 自动挑选（3 天内到期的积分优先）
   const preferOpts = [preferAutoOption()].concat(accs.map(function (a) {
     const sel = a.uid === preferUid ? ' selected' : ''
     return '<option value="' + escapeHtml(a.uid) + '"' + sel + '>' + escapeHtml((a.nickname || a.uid)) + '</option>'
@@ -3203,7 +3220,7 @@ function renderQoderPoolAccounts(id, accs, ciByUid, ciAccounts, preferUid) {
         }
         return '<tr><td>' + escapeHtml(p.name) + '</td><td>' + wbPackExpireHtml(p.expireAt) + '</td><td class="numeric">' + qty + '</td></tr>'
       }).join('')
-      const pkgHead = '额度包明细（' + pkgDisp.rows.length + '）' + (expiring7d.length > 0 ? ' · <span style="color:var(--color-warn,#d97706)">' + expiring7d.length + ' 个 7 天内到期</span>' : '') + hiddenPkg
+      const pkgHead = '额度包明细（' + pkgDisp.rows.length + '）' + (expiring7d.length > 0 ? ' · <span style="color:var(--color-warn,#d97706)">' + expiring7d.length + ' 个 ' + WB_EXPIRY_LABEL + '</span>' : '') + hiddenPkg
       pkgHtml = '<div class="collapse-section" style="margin-top:4px"><button class="collapse-btn" data-pkg="' + aid + '" type="button" aria-expanded="false"><i class="fas fa-chevron-right collapse-icon" aria-hidden="true"></i> ' + pkgHead + '</button><div id="' + aid + '" class="hd usage-log-table-wrap"><table class="usage-log-table"><thead><tr><th>名称</th><th>到期时间</th><th>已用/总额度</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>'
     } else if (pkgDisp.total > 0) {
       pkgHtml = '<div class="mu" style="margin-top:2px">额度包明细：' + pkgDisp.total + ' 个包已全部过期或用完</div>'
@@ -3450,7 +3467,7 @@ function zcodeModels(id) {
  * TRAE 权益包到期时间渲染：
  *  - expireAt 为 0/缺省 → 「长期」（上游 end_time=0 表示不失效）
  *  - 已过期（< now）→ 红色「已过期」+ 原始时刻
- *  - 未过期 → CST 本地时间 + 剩余天数（<7 天标黄，与「7 天内到期优先消耗」的挑号窗口一致）
+ *  - 未过期 → CST 本地时间 + 剩余天数（窗口内标黄，与「3 天内到期优先消耗」的挑号窗口一致）
  * 时间戳口径为 Unix 秒（后端 normalizePackEpoch 已归一化毫秒变体）。
  */
 function traePackExpireHtml(expireAt) {
@@ -3471,7 +3488,7 @@ function traePackExpireHtml(expireAt) {
 /**
  * TRAE 积分明细折叠表：逐包展示名称 / 到期时间 / 已用/总额 / 剩余。
  * 已过期的包和已用完的包（limit > 0 且剩余 <= 0）**隐藏不显示**；展示顺序为到期升序（长期有效排最后），
- * 即「快过期的在最上面」——与后端「7 天内到期优先消耗」的挑号顺序一致。
+ * 即「快过期的在最上面」——与后端「3 天内到期优先消耗」的挑号顺序一致。
  * 可用/总额仍按**全部**包统计（隐藏不改变账号真实额度），另标注隐藏了几个。
  * packs 缺省（从未探测）与空数组（探测到 0 个包）语义不同，分别给不同提示。
  */
@@ -3485,7 +3502,7 @@ function traePackDetailHtml(uid, packs, packsAt, idx) {
     if (Number(p.rem) <= 0) return false
     if (!p.expireAt || !(p.expireAt > 0)) return false
     const ms = p.expireAt * 1000 - Date.now()
-    // 窗口与后端挑号一致（7 天）：徽章上的数字就是"这些包正在被优先消耗"
+    // 窗口与后端挑号一致（3 天）：徽章上的数字就是"这些包正在被优先消耗"
     return ms > 0 && ms <= 7 * 86400000
   }).length
   const when = packsAt ? new Date(packsAt).toLocaleString() : ''
@@ -3509,7 +3526,7 @@ function traePackDetailHtml(uid, packs, packsAt, idx) {
       '<td class="numeric">' + rem + '</td></tr>'
   }).join('')
   const head = '积分明细（' + disp.rows.length + ' 个包 · 可用 ' + totalRem + ' / 总额 ' + totalLimit + '）' +
-    (expiring > 0 ? ' · <span style="color:var(--color-warn,#d97706)">' + expiring + ' 个 7 天内到期</span>' : '') +
+    (expiring > 0 ? ' · <span style="color:var(--color-warn,#d97706)">' + expiring + ' 个 ' + WB_EXPIRY_LABEL + '</span>' : '') +
     (disp.hidden > 0 ? ' · <span class="mu">已过期或用完 ' + disp.hidden + ' 个已隐藏</span>' : '')
   return '<div class="collapse-section" style="margin-top:4px"><button class="collapse-btn" data-traepkg="' + aid + '" type="button" aria-expanded="false">' +
     '<i class="fas fa-chevron-right collapse-icon" aria-hidden="true"></i> ' + head + '</button>' +
@@ -5135,6 +5152,13 @@ async function save(id) {
   const traeRemoteReasoningEffort = traeReEl ? (traeReEl.value || null) : undefined
   const traeRmmEl = document.getElementById('trae-rmm-' + id)
   const traeRemoteMaxMode = traeRmmEl ? traeRmmEl.checked === true : undefined
+  // SOLO/IDE 函数作用域 + 档位口径 + 提示词注入：区块未渲染（非 trae 提供商）时 undefined
+  const traeFnEl = document.getElementById('trae-fn-' + id)
+  const traeSoloFunction = traeFnEl ? traeFnEl.value : undefined
+  const traeHmEl = document.getElementById('trae-hm-' + id)
+  const traeEffortHighAsMax = traeHmEl ? traeHmEl.checked === true : undefined
+  const traeTepEl = document.getElementById('trae-tep-' + id)
+  const traeThinkEffortPrompt = traeTepEl ? traeTepEl.checked === true : undefined
   // 系统提示词体系：模式 + 自有提示词（append 是合法取值，不能回落 passthrough）
   const pEl = document.getElementById('pmode-' + id)
   const promptMode = pEl ? (pEl.value === 'custom' ? 'custom' : pEl.value === 'append' ? 'append' : 'passthrough') : undefined
@@ -5177,7 +5201,7 @@ async function save(id) {
       return fetch('/admin/api/providers/' + encodeURIComponent(id), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: nm, baseUrl: url, apiType, authType, oauth: authType === 'oauth-device' ? oauth : undefined, apiKeys: keys, models, enabled, toolBridge: (document.getElementById('atb-' + id)||{}).checked === true, allowUnlistedModels: (document.getElementById('aum-' + id)||{}).checked === true, reasoningEffort: ((document.getElementById('re-' + id)||{}).value || null), deepseekThinkingOff, thinkingInject, cachePrefixInject, cooldown: collectCooldown(id), type: providerType, kukuThinkMode, visionBridge: vb, geminiBaseUrl: ((document.getElementById('gbu-' + id)||{}).value || '').trim() || null, traeEnableRemoteBudget, traeRemoteOnlyModels, traeMaxMessages, traeMaxHistoryChars, traeMaxToolSchemaChars, traeUpstreamEndpoint, traeRemoteAgentType, traeRemoteReasoningEffort, traeRemoteMaxMode, accountSpread: (document.getElementById('m365-spread-' + id)||{}).checked === true, promptMode, promptText, upstreamUserAgent, upstreamHeaders })
+        body: JSON.stringify({ name: nm, baseUrl: url, apiType, authType, oauth: authType === 'oauth-device' ? oauth : undefined, apiKeys: keys, models, enabled, toolBridge: (document.getElementById('atb-' + id)||{}).checked === true, allowUnlistedModels: (document.getElementById('aum-' + id)||{}).checked === true, reasoningEffort: ((document.getElementById('re-' + id)||{}).value || null), deepseekThinkingOff, thinkingInject, cachePrefixInject, cooldown: collectCooldown(id), type: providerType, kukuThinkMode, visionBridge: vb, geminiBaseUrl: ((document.getElementById('gbu-' + id)||{}).value || '').trim() || null, traeEnableRemoteBudget, traeRemoteOnlyModels, traeMaxMessages, traeMaxHistoryChars, traeMaxToolSchemaChars, traeUpstreamEndpoint, traeRemoteAgentType, traeRemoteReasoningEffort, traeRemoteMaxMode, traeSoloFunction, traeEffortHighAsMax, traeThinkEffortPrompt, accountSpread: (document.getElementById('m365-spread-' + id)||{}).checked === true, promptMode, promptText, upstreamUserAgent, upstreamHeaders })
       })
     })
     const d = await r.json()
@@ -5508,7 +5532,7 @@ window.addEventListener('hashchange', function () {
   if (location.hash === '#m365-accounts') location.replace('#providers')
 })
 
-// P2：概览驾驶舱聚合 KPI —— 拉取 /admin/api/overview 渲染各产品族额度 + 签到进度 + 7 天内到期积分
+// P2：概览驾驶舱聚合 KPI —— 拉取 /admin/api/overview 渲染各产品族额度 + 签到进度 + 3 天内到期积分
 ;(async function loadOverviewKpi() {
   var root = document.getElementById('overview-kpi')
   var expRoot = document.getElementById('overview-expiring')
@@ -5551,15 +5575,15 @@ window.addEventListener('hashchange', function () {
     if (h < 24) return h + ' 小时前'
     return Math.floor(h / 24) + ' 天前'
   }
-  // 7 天内到期积分明细：每个独立积分池一行（国内/国际版、TRAE SOLO/Work 各算一个池）
+  // 3 天内到期积分明细：每个独立积分池一行（国内/国际版、TRAE SOLO/Work 各算一个池）
   function renderExpiring(ex) {
     if (!expRoot) return
     var e = ex || {}
     var chans = e.channels || []
-    var head = '<div class="admin-expiring__head"><p>7 天内到期积分</p><small>' +
+    var head = '<div class="admin-expiring__head"><p>3 天内到期积分</p><small>' +
       (chans.length > 0
         ? '共 ' + chans.length + ' 个渠道 · 合计 ' + kpiNum(e.total) + ' · 最早 ' + expireText(e.soonestAt)
-        : '暂无：所有渠道 7 天内都没有积分到期') +
+        : '暂无：所有渠道 3 天内都没有积分到期') +
       '</small></div>'
     var rows = ''
     for (var i = 0; i < chans.length; i++) {

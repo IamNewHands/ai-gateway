@@ -194,6 +194,110 @@ describe('refreshBrowserTokenState — 失败原因透出', () => {
   })
 })
 
+describe('refreshOauthPoolAccount — per-uid 单飞（轮换被并发打断修复）', () => {
+  it('同一账号并发刷新两次 → 上游只被调用一次，两个调用方拿到同一结果', async () => {
+    const provider = makeProvider()
+    const { env } = makeEnv([provider])
+    await writeOauthPool(env, PID, [{
+      uid: 'uid-a', nickname: 'A', token: makeToken(CN_JWT, 'rt-a'),
+      enabled: true, state: { credits: 0, disabled: false, until: 0, errCount: 0 }, updatedAt: Date.now(),
+    }])
+
+    let refreshCalls = 0
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    globalThis.fetch = vi.fn(async () => {
+      refreshCalls++
+      await gate // 卡住第一个刷新，保证第二个调用真的并发进来
+      return okRefresh(CN_JWT + '-a2', 'rt-a-rotated')
+    }) as any
+
+    const first = refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!)
+    const second = refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!)
+    release()
+    const [r1, r2] = await Promise.all([first, second])
+
+    // 关键：refresh 是真实凭据轮换，并发第二次必得 invalid_grant，故只许打一次上游
+    expect(refreshCalls).toBe(1)
+    expect(r1?.token.refresh_token).toBe('rt-a-rotated')
+    expect(r2?.token.refresh_token).toBe('rt-a-rotated')
+  })
+
+  it('单飞失败 → 每个等待者都收到失败原因（不是只有第一个）', async () => {
+    const provider = makeProvider()
+    const { env } = makeEnv([provider])
+    await writeOauthPool(env, PID, [{
+      uid: 'uid-a', nickname: 'A', token: makeToken(CN_JWT, 'rt-dead'),
+      enabled: true, state: { credits: 0, disabled: false, until: 0, errCount: 0 }, updatedAt: Date.now(),
+    }])
+
+    let refreshCalls = 0
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    globalThis.fetch = vi.fn(async () => {
+      refreshCalls++
+      await gate
+      return new Response(JSON.stringify({
+        code: 12153, msg: '400 Bad Request: invalid_grant: Invalid refresh token',
+      }), { status: 401, headers: { 'Content-Type': 'application/json' } })
+    }) as any
+
+    const f1: any[] = []
+    const f2: any[] = []
+    const first = refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!, { onFailure: (f) => f1.push(f) })
+    const second = refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!, { onFailure: (f) => f2.push(f) })
+    release()
+    const [r1, r2] = await Promise.all([first, second])
+
+    expect(refreshCalls).toBe(1)
+    expect(r1).toBeNull()
+    expect(r2).toBeNull()
+    expect(f1).toHaveLength(1)
+    expect(f2).toHaveLength(1)
+    expect(f2[0].code).toBe(12153)
+  })
+
+  it('不同账号不互相合并（单飞只按 providerId:uid 收敛）', async () => {
+    const provider = makeProvider()
+    const { env } = makeEnv([provider])
+    await writeOauthPool(env, PID, [
+      { uid: 'uid-a', nickname: 'A', token: makeToken(CN_JWT, 'rt-a'), enabled: true, state: { credits: 0, disabled: false, until: 0, errCount: 0 }, updatedAt: Date.now() },
+      { uid: 'uid-b', nickname: 'B', token: makeToken(CN_JWT, 'rt-b'), enabled: true, state: { credits: 0, disabled: false, until: 0, errCount: 0 }, updatedAt: Date.now() },
+    ])
+
+    let refreshCalls = 0
+    globalThis.fetch = vi.fn(async () => {
+      refreshCalls++
+      return okRefresh(CN_JWT + '-' + refreshCalls, 'rt-new-' + refreshCalls)
+    }) as any
+
+    await Promise.all([
+      refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!),
+      refreshOauthPoolAccount(env, PID, 'uid-b', provider.oauth!),
+    ])
+    expect(refreshCalls).toBe(2)
+  })
+
+  it('单飞结束后表被清理，下一次调用重新打上游（不会永久复用旧结果）', async () => {
+    const provider = makeProvider()
+    const { env } = makeEnv([provider])
+    await writeOauthPool(env, PID, [{
+      uid: 'uid-a', nickname: 'A', token: makeToken(CN_JWT, 'rt-a'),
+      enabled: true, state: { credits: 0, disabled: false, until: 0, errCount: 0 }, updatedAt: Date.now(),
+    }])
+
+    let refreshCalls = 0
+    globalThis.fetch = vi.fn(async () => {
+      refreshCalls++
+      return okRefresh(CN_JWT + '-x' + refreshCalls, 'rt-x' + refreshCalls)
+    }) as any
+
+    await refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!)
+    await refreshOauthPoolAccount(env, PID, 'uid-a', provider.oauth!)
+    expect(refreshCalls).toBe(2)
+  })
+})
+
 describe('describeRefreshFailure — 面板文案', () => {
   it('http + code 形态', () => {
     expect(describeRefreshFailure({ stage: 'http', status: 401, code: 12153, message: 'invalid_grant' }))

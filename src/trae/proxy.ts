@@ -13,7 +13,7 @@
 import type { Env, Provider } from '../types'
 import { withSSEKeepAlive } from '../opencode'
 import { getPerfSettings } from '../perf'
-import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_RAW_MAX_HISTORY_CHARS, TRAE_RAW_MAX_MESSAGES, TRAE_RAW_MAX_TOOL_SCHEMA_CHARS, TRAE_REMOTE_AGENT_PROBE_MS, TRAE_REMOTE_FIRST_EVENT_TIMEOUT_MS, TRAE_STATIC_MODEL_IDS, TRAE_STREAM_IDLE_TIMEOUT_MS, TRAE_WORK_CONSTANTS, isWorkModel, normalizeTraeModelName } from './constants'
+import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_RAW_MAX_HISTORY_CHARS, TRAE_RAW_MAX_MESSAGES, TRAE_RAW_MAX_TOOL_SCHEMA_CHARS, TRAE_REMOTE_AGENT_PROBE_MS, TRAE_REMOTE_FIRST_EVENT_TIMEOUT_MS, TRAE_STATIC_MODEL_IDS, TRAE_STREAM_IDLE_TIMEOUT_MS, TRAE_WORK_CONSTANTS, isWorkModel, normalizeTraeModelName, resolveSoloFunction } from './constants'
 import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeQuotaError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
 import { isRemoteOnlyModel, RemoteQueryTooLargeError, TRAE_REMOTE_QUERY_MAX_CHARS, type HistoryBudget } from './payload'
 import { aggregateSoloSse, aggregateWorkSse, soloStreamToOpenAIStream, workStreamToOpenAIStream } from './sse'
@@ -27,7 +27,8 @@ import {
   touchRemoteSession,
   unregisterRemoteSession,
 } from './session-registry'
-import { rawRequestedEffort, reasoningDisabledByRequest, requestedEffortLevel, type TraeEffortLevel } from './reasoning-effort'
+import { rawRequestedEffort, reasoningDisabledByRequest, requestedEffortLevel, type EffortMappingOptions, type TraeEffortLevel } from './reasoning-effort'
+import { applyThinkEffort } from './think-effort'
 import type { TraeRemoteEvent } from './types'
 import type { SOLOStreamError, TraeAccount } from './types'
 import { writeLog } from '../admin'
@@ -153,6 +154,24 @@ export function mapTraeModel(model: string, known: ReadonlySet<string>): string 
   const ciNorm = caseInsensitiveModelLookup(known, norm)
   if (ciNorm !== null) return ciNorm
   throw new Error(`unknown model ${model}`)
+}
+
+/**
+ * 从请求体里取**客户端自带的**会话 id（没有就返回 undefined，由 `prepareBody` 现生成）。
+ *
+ * 为什么读这几个键：OpenAI SDK / Codex / DSH 都会带会话标识，只是键名不同
+ *（`session_id` 最常见；`conversation_id` 是 Responses 口径；`user` 有时被客户端塞成
+ * 稳定会话键）。上游用它做前缀缓存锚点与账单归集，我们只做「有就透传」，不做推断。
+ *
+ * **刻意不读 `metadata` / 任意嵌套字段**：猜错会把两个无关请求并成一条账单，
+ * 那比「没有 session_id」更糟。
+ */
+function requestedTraeSessionId(body: Record<string, unknown>): string | undefined {
+  for (const key of ['session_id', 'sessionId', 'conversation_id', 'conversationId']) {
+    const v = body[key]
+    if (typeof v === 'string' && v.trim() !== '') return v.trim()
+  }
+  return undefined
 }
 
 /**
@@ -761,13 +780,14 @@ async function proxyTraeRemoteRequest(
     : {}
   let requestBody: Record<string, unknown> = rescued
   const configuredEffort = typeof provider.traeRemoteReasoningEffort === 'string' ? provider.traeRemoteReasoningEffort.trim() : ''
-  if (configuredEffort && !requestedEffortLevel(rescued)) {
+  const effortOpts: EffortMappingOptions = { highAsMax: provider.traeEffortHighAsMax !== false }
+  if (configuredEffort && !requestedEffortLevel(rescued, effortOpts)) {
     requestBody = { ...rescued, reasoning_effort: configuredEffort }
   }
   // 下发思考内容的前提：客户端要了档位，**且**没有明确说「不要思考」。
   // 后者必须单独判：`none` 会被归一化成最低档 `light`，光看归一化结果会把
   // 「不要思考」误读成「要一点点思考」，进而把 reasoning_content 发出去。
-  const includeReasoning = requestedEffortLevel(requestBody) !== '' && !reasoningDisabledByRequest(requestBody)
+  const includeReasoning = requestedEffortLevel(requestBody, effortOpts) !== '' && !reasoningDisabledByRequest(requestBody)
 
   for (let i = 0; i < MAX_ROTATE; i++) {
     const account = await pickTraeAccount(env, provider.id, accounts, tried, provider.preferTraeUid, concurrency, idleMs)
@@ -856,6 +876,7 @@ async function proxyTraeRemoteRequest(
               ? provider.traeMaxHistoryChars
               : TRAE_REMOTE_QUERY_MAX_CHARS,
             sessionVariant: tierFallbackUsed ? 'work-fallback' : '',
+            effortHighAsMax: provider.traeEffortHighAsMax !== false,
           })
           // 登记存活会话（见 session-registry 注释）：隔离进程若在「建会话」与「回收」
           // 之间直接死掉，就再没人知道这个 id —— 只能靠 KV 登记 + cron 的 reaper 兜底。
@@ -1223,6 +1244,40 @@ export async function proxyTraeChatRequest(
   }
   body['model'] = configName // setModelInBody：替换为 config_name
 
+  // 函数作用域（`solo_work_lite` / `chat_v3` / `solo_agent`）：
+  // 未配置 = 默认值 = 改动前行为（请求体 `function` 与请求头都不变）。
+  // 这是「降智」的首要嫌疑：三个作用域的模型目录与上游配置互不通用，走错作用域会表现为
+  // 「同一个模型，反代比客户端笨、思考还更长」。见 constants.ts 的 TRAE_SOLO_FUNCTIONS。
+  const soloFunction = resolveSoloFunction(provider.traeSoloFunction)
+
+  // 思考强度映射口径：默认 `high` 顶到上游最强档（既有行为）；`traeEffortHighAsMax === false`
+  // 时改为对齐上游口径（`medium`/`high` → 中间档 `high`），把最强档留给 xhigh/max/ultra。
+  const effortOpts: EffortMappingOptions = { highAsMax: provider.traeEffortHighAsMax !== false }
+
+  // 档位来源：**请求体优先，抢救载体兜底**。
+  //
+  // 为什么需要兜底：Anthropic 入口会在 `rescueTraeReasoningEffort` 之后调
+  // `sanitizeUpstreamBody`，而后者会删掉 `reasoning_effort`（那是给通用 OpenAI 兼容上游
+  // 准备的清理，TRAE 分支不该吃这个副作用）。抢救时把档位原样复制进 `__trae_effort`，
+  // 这里读它，保证「Claude Code 走 /v1/messages 设的档位」也能被 SOLO 注入看到。
+  const rescuedEffort = (body['__trae_effort'] && typeof body['__trae_effort'] === 'object' && !Array.isArray(body['__trae_effort']))
+    ? body['__trae_effort'] as Record<string, unknown>
+    : null
+  const effortLevel = requestedEffortLevel(body, effortOpts)
+    || (rescuedEffort ? requestedEffortLevel(rescuedEffort, effortOpts) : '')
+
+  // SOLO/IDE 没有承载档位的字段 → 用提示词注入表达（可选，默认关闭）。
+  // 必须在 prepareBody 之前改 messages（它会把字符串 content 转成块数组）。
+  if (provider.traeThinkEffortPrompt === true) {
+    const applied = applyThinkEffort(body['messages'], configName, effortLevel)
+    if (applied.injected) {
+      const msg = `[trae-think-effort] provider=${provider.id} model=${configName}`
+        + ` level=${applied.injected} fn=${soloFunction}`
+      console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）：仅档位与模型名，无凭据
+      writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响转发 */ })
+    }
+  }
+
   const prompt = extractLastUserPrompt(body['messages'] as any[])
   const hasTools = Array.isArray(body['tools']) && (body['tools'] as unknown[]).length > 0
 
@@ -1312,7 +1367,12 @@ export async function proxyTraeChatRequest(
     const timing: TraeConnectTiming = {}
     const attemptStartedAt = Date.now()
     try {
-      resp = await chatStream(account, body, timing, transportStageDeadlineMs(transportAttempts))
+      resp = await chatStream(account, body, timing, transportStageDeadlineMs(transportAttempts), {
+        soloFunction,
+        // 会话/账单键：客户端（DSH/Codex）会带自己的会话 id，优先用它 —— 同一会话的多轮
+        // 共用前缀缓存锚点；没带则 prepareBody 现生成一个（绝不跨请求复用）。
+        sessionId: requestedTraeSessionId(body),
+      })
     } catch (e) {
       lastErr = e as Error
       const kind = (e as any).kind || 'client'

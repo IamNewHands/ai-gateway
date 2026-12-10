@@ -103,3 +103,25 @@ describe('AgentRouter default.scheduled integration', () => {
     expect(jobs.logs).not.toHaveBeenCalled()
   })
 })
+
+describe('token 刷新只有一个驱动（2026-12-10 重复刷新收敛）', () => {
+  it('`0 */2 * * *` 是刷新驱动', async () => {
+    await gateway.scheduled(event('0 */2 * * *'), env, ctx)
+    expect(jobs.oauth).toHaveBeenCalledOnce()
+  })
+
+  it.each(['0 * * * *', '0 20 * * *', '5 2,14 * * *', '30 15 * * *', '*/5 * * * *'])(
+    '`%s` 不再顺带刷新 token', async (cron) => {
+      await gateway.scheduled(event(cron), env, ctx)
+      expect(jobs.oauth).not.toHaveBeenCalled()
+    },
+  )
+
+  it('`0 * * * *` 仍执行它自己的维护任务（只是不再刷新）', async () => {
+    await gateway.scheduled(event('0 * * * *'), env, ctx)
+    expect(jobs.cleanup).toHaveBeenCalledOnce()
+    expect(jobs.dsCleanup).toHaveBeenCalledOnce()
+    expect(jobs.dsPurge).toHaveBeenCalledOnce()
+    expect(jobs.oauth).not.toHaveBeenCalled()
+  })
+})

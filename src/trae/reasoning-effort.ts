@@ -82,12 +82,47 @@ const EFFORT_ALIASES: Record<string, TraeEffortLevel> = {
   very_high: 'extra_high',
   max: 'extra_high',
   maximum: 'extra_high',
+  // 公开 API 调用方（Codex / 部分 SDK）习惯用 `ultra` 表示最高档；上游把同一档叫
+  // `extra_high`。不认它会让「明确要最强」的请求变成「没要求」（源侧别名表同款）。
+  ultra: 'extra_high',
+}
+
+/**
+ * 「客户端 high 不顶到最强档」时的别名表（`traeEffortHighAsMax === false`）。
+ *
+ * 与上面那张表**只差一个键**：`high` 落到中间档 `high`，而不是 `extra_high`。
+ * 为什么值得做成开关而不是直接改默认值：
+ *  - 上游只有三档，客户端（DSH / OpenAI SDK）常用 low/medium/high；
+ *  - 默认表把三者一一映射（medium→high, high→extra_high），代价是**选 high 就等于选最强档**，
+ *    实测表现就是「思考时间非常长」；
+ *  - 但「一一映射」本身也有正当理由（三档不塌陷），所以两种口径都要能选，
+ *    默认保持既有行为，由面板显式切到上游口径。
+ *
+ * 注意 `xhigh` / `max` / `ultra` 等**显式的**最强档别名**不受影响** —— 用户明确要最强档时
+ * 必须还是最强档，这个开关只重新解释含义暧昧的 `high`。
+ */
+const EFFORT_ALIASES_HIGH_IS_MID: Record<string, TraeEffortLevel> = {
+  ...EFFORT_ALIASES,
+  high: 'high',
+  // OpenAI 的 `medium` 与上游 `high` 同义，保持不动（否则 medium/high 会双双塌到 light）。
+}
+
+/**
+ * 档位映射选项。
+ *
+ * `highAsMax`（默认 `true`）= 客户端 `high` 顶到上游 `extra_high`（既有行为）。
+ * 传 `false` 改为对齐上游口径：`medium`/`high` → `high`，最强档只认
+ * `xhigh`/`max`/`ultra`/`extra_high`。
+ */
+export interface EffortMappingOptions {
+  highAsMax?: boolean
 }
 
 /** 归一化一个档位字符串；不认识 → ''（不猜）。 */
-export function normalizeEffortLevel(value: unknown): TraeEffortLevel | '' {
+export function normalizeEffortLevel(value: unknown, opts?: EffortMappingOptions): TraeEffortLevel | '' {
   const text = String(value ?? '').trim().toLowerCase().replace(/ /g, '_')
-  return EFFORT_ALIASES[text] ?? ''
+  const table = opts?.highAsMax === false ? EFFORT_ALIASES_HIGH_IS_MID : EFFORT_ALIASES
+  return table[text] ?? ''
 }
 
 /**
@@ -110,22 +145,22 @@ export function effortLevelFromBudget(budget: unknown): TraeEffortLevel | '' {
  * 读取顺序（先具体后笼统）：`reasoning_effort` / `reasoningEffort` / `thinking_effort`
  * → `reasoning.effort` → `thinking.effort`|`thinking.level` → `thinking.budget_tokens`。
  */
-export function requestedEffortLevel(body: unknown): TraeEffortLevel | '' {
+export function requestedEffortLevel(body: unknown, opts?: EffortMappingOptions): TraeEffortLevel | '' {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return ''
   const obj = body as Record<string, any>
   for (const key of ['reasoning_effort', 'reasoningEffort', 'thinking_effort']) {
-    const level = normalizeEffortLevel(obj[key])
+    const level = normalizeEffortLevel(obj[key], opts)
     if (level) return level
   }
   const reasoning = obj['reasoning']
   if (reasoning && typeof reasoning === 'object' && !Array.isArray(reasoning)) {
-    const level = normalizeEffortLevel((reasoning as Record<string, any>)['effort'])
+    const level = normalizeEffortLevel((reasoning as Record<string, any>)['effort'], opts)
     if (level) return level
   }
   const thinking = obj['thinking']
   if (thinking && typeof thinking === 'object' && !Array.isArray(thinking)) {
     const t = thinking as Record<string, any>
-    const level = normalizeEffortLevel(t['effort'] ?? t['level'])
+    const level = normalizeEffortLevel(t['effort'] ?? t['level'], opts)
     if (level) return level
     const byBudget = effortLevelFromBudget(t['budget_tokens'] ?? t['budgetTokens'])
     if (byBudget) return byBudget
@@ -144,11 +179,11 @@ export function requestedEffortLevel(body: unknown): TraeEffortLevel | '' {
  * 把 `medium` 的请求钳到 `light` —— 既静默降了档，又让「模型支持哪些档位」这个
  * **安全边界**失真（反过来还可能把上游没声明的档位发出去）。
  */
-function declaredEffortLevel(value: unknown): TraeEffortLevel | '' {
+function declaredEffortLevel(value: unknown, opts?: EffortMappingOptions): TraeEffortLevel | '' {
   const text = String(value ?? '').trim().toLowerCase().replace(/ /g, '_')
   if (text === 'light' || text === 'high' || text === 'extra_high') return text
   // 兜底：容忍目录里写客户端别名（如 `medium`）
-  return normalizeEffortLevel(text)
+  return normalizeEffortLevel(text, opts)
 }
 
 /**
@@ -157,11 +192,14 @@ function declaredEffortLevel(value: unknown): TraeEffortLevel | '' {
  * `support_thinking` 不为真 → 返回空数组（= 该模型不接受档位，一个字都不要写进请求）。
  * 这是本模块的**安全边界**：上游没声明支持就绝不投递，避免给上游塞它不认识的字段。
  */
-export function supportedEffortLevels(config: TraeReasoningEffortConfig | undefined | null): TraeEffortLevel[] {
+export function supportedEffortLevels(
+  config: TraeReasoningEffortConfig | undefined | null,
+  opts?: EffortMappingOptions
+): TraeEffortLevel[] {
   if (!config || typeof config !== 'object') return []
   if (!config.support_thinking) return []
   const options = Array.isArray(config.options) ? config.options : []
-  const normalized = new Set(options.map((o) => declaredEffortLevel(o)).filter(Boolean))
+  const normalized = new Set(options.map((o) => declaredEffortLevel(o, opts)).filter(Boolean))
   return TRAE_EFFORT_LEVELS.filter((level) => normalized.has(level))
 }
 
@@ -244,11 +282,12 @@ export function clampEffortLevel(requested: TraeEffortLevel | '', supported: Tra
  */
 export function applyReasoningEffort(
   customModel: Record<string, any> | null | undefined,
-  body: unknown
+  body: unknown,
+  opts?: EffortMappingOptions
 ): [Record<string, any> | null | undefined, TraeEffortLevel | ''] {
   if (!customModel || typeof customModel !== 'object') return [customModel, '']
   const config = customModel['reasoning_effort_config'] as TraeReasoningEffortConfig | undefined
-  const level = clampEffortLevel(requestedEffortLevel(body), supportedEffortLevels(config))
+  const level = clampEffortLevel(requestedEffortLevel(body, opts), supportedEffortLevels(config, opts))
   if (!level) return [{ ...customModel }, '']
   const updated: Record<string, any> = { ...customModel }
   if ('reasoning_effort_level' in updated) {

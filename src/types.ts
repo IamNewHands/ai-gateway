@@ -266,6 +266,33 @@ export interface Provider {
    */
   traeUpstreamEndpoint?: 'solo' | 'remote'
   /**
+   * TRAE **SOLO/IDE 函数作用域**（请求体 `function` + `X-Ide-Function`/`X-App-Function` 头）。
+   *
+   * 为什么这是「降智」的首要嫌疑：TRAE 的模型目录与上游配置**按 function 隔离**。反代此前把
+   * `function` 写死成 `solo_work_lite`（TraeWork Lite 兼容适配器），而客户端 IDE 主聊天走
+   * `chat_v3`、SOLO 走 `solo_agent`。同一模型名在三个作用域里可能绑到不同的上游配置，
+   * 表现就是「同一个模型，反代比客户端笨、思考还更长」。
+   *
+   * **未配置 = 零变化**：`function` 仍是 `solo_work_lite`，且不下发那两个请求头。
+   */
+  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent'
+  /**
+   * 客户端 `high` 档是否顶到上游最强档 `extra_high`（默认 `true` = 现有行为）。
+   *
+   * 上游只有 `light`/`high`/`extra_high`。默认把客户端的 low/medium/high 一一映射到三档，
+   * 于是「选 high = 最强档 = 思考时间最长」。置 `false` 改为对齐上游口径：
+   * `medium`/`high` → `high`（中间档），最强档只留给 `xhigh`/`max`/`ultra`。
+   */
+  traeEffortHighAsMax?: boolean
+  /**
+   * SOLO/IDE 端点的**思考强度提示词注入**（默认 `false`）。
+   *
+   * `reasoning_effort` 只在 Remote 生效；SOLO/IDE 没有承载档位的字段，只能靠提示词表达。
+   * 开启后按模型族注入固定前缀（GLM 短标签 / DeepSeek-V4-Pro Absolute 长串 / Kimi 低思考约束），
+   * 未命中的模型静默跳过。见 `src/trae/think-effort.ts`。
+   */
+  traeThinkEffortPrompt?: boolean
+  /**
    * Remote 的 executor 档位：`'agent'`（`solo_agent_remote`，1M 上下文，默认）
    * 或 `'work'`（`solo_work_remote`，200K 兜底）。
    *
@@ -619,6 +646,12 @@ export interface CreateProviderRequest {
   traeRemoteAgentType?: 'agent' | 'work'
   traeRemoteReasoningEffort?: string
   traeRemoteMaxMode?: boolean
+  /** TRAE SOLO/IDE 函数作用域（见 Provider.traeSoloFunction；null/空 = 默认 solo_work_lite） */
+  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent' | null
+  /** 客户端 high 是否顶到最强档（见 Provider.traeEffortHighAsMax；传 null 恢复默认 true） */
+  traeEffortHighAsMax?: boolean | null
+  /** SOLO/IDE 思考强度提示词注入开关（见 Provider.traeThinkEffortPrompt） */
+  traeThinkEffortPrompt?: boolean | null
   /** M365 会话级多账号分摊（Account Spread）：开启后跨请求轮询不同健康账号分摊负载 */
   accountSpread?: boolean
 }
@@ -665,6 +698,12 @@ export interface UpdateProviderRequest {
   traeRemoteAgentType?: 'agent' | 'work' | null
   traeRemoteReasoningEffort?: string | null
   traeRemoteMaxMode?: boolean | null
+  /** TRAE SOLO/IDE 函数作用域（传 null/'solo_work_lite' 恢复默认路径） */
+  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent' | null
+  /** 客户端 high 是否顶到最强档（传 null 恢复默认 true） */
+  traeEffortHighAsMax?: boolean | null
+  /** SOLO/IDE 思考强度提示词注入开关（传 null 关闭） */
+  traeThinkEffortPrompt?: boolean | null
   /** M365 会话级多账号分摊（Account Spread，传 false/null 关闭） */
   accountSpread?: boolean | null
   /** 系统提示词体系：'passthrough'（传 null 恢复默认）| 'custom' | 'append' */
@@ -719,6 +758,12 @@ export interface UpsertProviderRequest {
   traeRemoteAgentType?: 'agent' | 'work'
   traeRemoteReasoningEffort?: string
   traeRemoteMaxMode?: boolean
+  /** TRAE SOLO/IDE 函数作用域（缺省 = solo_work_lite） */
+  traeSoloFunction?: 'solo_work_lite' | 'chat_v3' | 'solo_agent'
+  /** 客户端 high 是否顶到最强档（缺省 = true，既有行为） */
+  traeEffortHighAsMax?: boolean
+  /** SOLO/IDE 思考强度提示词注入开关（缺省 = false） */
+  traeThinkEffortPrompt?: boolean
   /** M365 会话级多账号分摊（Account Spread） */
   accountSpread?: boolean
   /** 系统提示词体系：'passthrough'（缺省）| 'custom'（替换）| 'append'（追加并用） */
@@ -789,6 +834,23 @@ export interface CheckinResult {
   activityReport?: { success: boolean; message: string }
   /** 猫猫旅行状态与收益（P2） */
   catTravel?: { state: string; reward?: number; message: string; buddyName?: string }
+  /**
+   * 签到**活动**（season）状态：到期时刻 + 剩余时长 + 是否临近到期。
+   *
+   * 签到是按 season 发放的活动，每季有 `end_time`（官方 season 10 为 2026-12-31 23:59:59）。
+   * 到期后签到会开始返回业务错误，而面板此前只会显示「签到失败」——
+   * 看不出是活动结束还是账号故障。这里透出到期时刻，剩余不足 7 天时面板可提前告警。
+   */
+  activityEnd?: {
+    /** 活动结束时刻（epoch ms）；0 = 上游未下发 */
+    endAt: number
+    /** 剩余时长（ms）；已结束为 0 */
+    remainingMs: number
+    /** 剩余不足 7 天（或已结束）→ 需要提醒用户关注活动续期 */
+    endingSoon: boolean
+    /** 上游原始状态串（active / ended / …） */
+    state: string
+  }
   /**
    * 连登奖励兑换 + 连登抽奖结果（P2，移植 workbuddy2api 91418c5）。
    * CN 与 global 都执行（2026-10-11 实测解除 global 门控：workbuddy.ai 的 growth 域

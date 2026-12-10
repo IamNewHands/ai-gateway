@@ -578,10 +578,16 @@ app.onError((err, c) => {
 
 // ===== Cron：定时任务（按 event.cron 分发） =====
 // crons（见 wrangler.toml）：
-//   "0 */2 * * *"   —— 每 2 小时刷新 OAuth token
+//   "0 */2 * * *"   —— 每 2 小时刷新 OAuth token（**唯一**的刷新驱动，见下）
 //   "5 2,14 * * *"  —— 每日 10:05/22:05（北京时间）WorkBuddy/Qoder/TRAE/AgentRouter 签到
-//   "0 * * * *"     —— 每小时 M365 对话自动清理
+//   "0 * * * *"     —— 每小时 M365 对话自动清理 + DeepSeek 会话维护（**不再顺带刷新 token**）
 //   "0 20 * * *"    —— 每日 04:00（北京时间）M365 账号健康检查（临期刷新 + 复活误判不可用账号）
+//
+// 2026-12-10：`0 * * * *` 曾"顺带"执行一遍 token 刷新，与 `0 */2 * * *` 在偶数整点同时触发
+// 两条独立 Worker 调用 → 同一账号被并发刷新两次。WorkBuddy 的 refresh 是真实凭据轮换，
+// 并发刷新的后者必得 12153 invalid_grant，写回顺序不定还会把已轮换的旧 RT 覆盖回去。
+// 现改为单一驱动：只有 `0 */2 * * *` 刷新，`0 * * * *` 处理完自己的维护任务即返回。
+//
 // ⚠️ Cloudflare ES Module Workers 只认 default export 上的 handler：
 //    scheduled 若写成 named export（export async function scheduled），运行时找不到
 //    default.scheduled，cron 触发后会被静默丢弃 → 定时签到/token 刷新均不执行。
@@ -639,9 +645,15 @@ async function scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext)
       // 维护失败绝不能影响同一 cron 上的其他任务
       console.error(`[deepseek-maintenance] cron failed: ${err instanceof Error ? err.message : String(err)}`)
     }
-    // 注意：不再在此直接 return。
-    // 0 * * * * 与 0 */2 * * * 在整点重叠，每小时整点顺带执行 token 刷新与保活，
-    // 确保各 OAuth/M365 账号池的主动保活与临期刷新任务绝不被截断跳过。
+    // ===== 必须在此 return（2026-12-10，重复刷新收敛）=====
+    // 旧实现刻意不 return，让每小时整点"顺带"执行 token 刷新与保活——理由是"确保各池
+    // 的主动保活绝不被截断跳过"。但 `0 * * * *` 与 `0 */2 * * *` 在**每个偶数整点**同时触发
+    // 两条**互相独立**的 Worker 调用，两条都会遍历刷新同一批账号池 → 同一账号被并发刷新
+    // 两次。WorkBuddy 的 refresh 是真实凭据轮换（上游每次换新就把旧 RT 作废），并发刷新
+    // 的后者必得 `12153 invalid_grant`，写回顺序不定还会把已轮换的旧 RT 覆盖回去，
+    // 之后该账号刷新恒失败、只能重新登录。
+    // 保活并不依赖这条顺带：`0 */2 * * *` 本身就是每 2 小时的完整刷新，下面的刷新段就是它。
+    return
   }
   if (event.cron === '0 20 * * *') {
     // M365 账号每日健康检查（04:00 北京时间）：临期/过期 token 自动刷新 + 复活被误判不可用的账号
@@ -678,7 +690,7 @@ async function scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext)
     }
     return
   }
-  // token 刷新（默认 / "0 */2 * * *" / "0 * * * *" 整点顺带）——OAuth 提供商 + TRAE SOLO 预刷新 + Cline 账号探活
+  // token 刷新（仅 "0 */2 * * *" 到达这里）——OAuth 提供商 + TRAE SOLO 预刷新 + Cline 账号探活
   try {
     const providers = (await getProviders(env)) as Provider[]
     const oauthProviders = providers.filter((p) => p.authType === 'oauth-device' && p.oauth)

@@ -147,6 +147,16 @@ export interface TraeModelInfo {
   name: string
   contextWindow: number
   maxTokens: number
+  /**
+   * 该条目来自哪个 `function` 作用域（`solo_work_lite` / `chat_v3` / `solo_agent`）。
+   *
+   * 为什么必须带上：三个作用域的目录**不通用**，同一模型名可能在 A 里有、B 里没有。
+   * 合并成一张表时若不记来源，面板就只剩一个名字，用户没法知道「这个模型该配哪个作用域」，
+   * 也就没法解释「列表里有、调用 4001」。
+   */
+  endpoint?: string
+  /** 该模型名在**所有**声明它的作用域里（多作用域时长度 > 1） */
+  endpoints?: string[]
 }
 
 /**

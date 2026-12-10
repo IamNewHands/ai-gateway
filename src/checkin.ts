@@ -78,6 +78,8 @@ import {
   delayMs,
   completeGlobalRegionFlow,
   fetchIntlCountries,
+  fetchCheckinActivityStatus,
+  CHECKIN_ACTIVITY_WARN_MS,
   type RegionCountry,
   type AuthRejectedHandler,
   ACTIVITY_ACCOUNT_DELAY_MS,
@@ -877,6 +879,27 @@ async function checkinOauthPoolAccount(
   const status = await fetchCheckinStatus(token, 'cn', auth)
   // 状态探测可能已刷新 token → 后续请求统一用"当前" token，避免签到用新、额度用旧
   token = auth.token()
+  // 签到活动（season）到期预警（2026-12-10）：签到按季发放，每季有 end_time
+  //（官方 season 10 = 2026-12-31 23:59:59）。到期后签到会开始返回业务错误，
+  // 而面板只会显示「签到失败」——看不出是活动结束还是账号故障。这里透出到期时刻，
+  // 剩余不足 7 天时记一条 warn 日志，便于在收入断档前重新评估。
+  try {
+    const act = await fetchCheckinActivityStatus(token, 'cn', {
+      uid, enterpriseId, deviceToken: account.token?.device_token || provider.oauth?.deviceToken,
+      onAuthRejected: auth.onAuthRejected,
+    })
+    if (act && act.endAt > 0) {
+      const endingSoon = act.remainingMs <= CHECKIN_ACTIVITY_WARN_MS
+      base.activityEnd = { endAt: act.endAt, remainingMs: act.remainingMs, endingSoon, state: act.state }
+      if (endingSoon) {
+        const days = Math.max(0, Math.floor(act.remainingMs / 86400000))
+        try {
+          await writeLog(env, 'warn', `[checkin] 签到活动即将到期（剩 ${days} 天）`,
+            `provider=${provider.id} end=${new Date(act.endAt).toISOString()} state=${act.state}`)
+        } catch { /* ignore */ }
+      }
+    }
+  } catch { /* 预警失败不影响签到 */ }
   if (status) {
     base.todayCheckedIn = status.todayCheckedIn
     base.streakDays = status.streakDays

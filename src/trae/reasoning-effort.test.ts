@@ -238,6 +238,40 @@ describe('applyReasoningEffort：写进 custom_model', () => {
   })
 })
 
+describe('normalizeEffortLevel：highAsMax=false 时 high 只到中间档', () => {
+  it('high → high（不再顶到 extra_high），medium 仍 → high', () => {
+    expect(normalizeEffortLevel('high', { highAsMax: false })).toBe('high')
+    expect(normalizeEffortLevel('medium', { highAsMax: false })).toBe('high')
+    expect(normalizeEffortLevel('low', { highAsMax: false })).toBe('light')
+  })
+
+  it('显式最强档别名不受影响（用户明确要最强就是最强）', () => {
+    for (const raw of ['xhigh', 'max', 'maximum', 'ultra', 'extra_high', 'very_high']) {
+      expect(normalizeEffortLevel(raw, { highAsMax: false })).toBe('extra_high')
+    }
+  })
+
+  it('默认（不传 / true）保持既有映射：high → extra_high', () => {
+    expect(normalizeEffortLevel('high')).toBe('extra_high')
+    expect(normalizeEffortLevel('high', { highAsMax: true })).toBe('extra_high')
+  })
+
+  it('requestedEffortLevel 透传同一口径（含 reasoning.effort / thinking.effort）', () => {
+    expect(requestedEffortLevel({ reasoning_effort: 'high' }, { highAsMax: false })).toBe('high')
+    expect(requestedEffortLevel({ reasoning: { effort: 'high' } }, { highAsMax: false })).toBe('high')
+    expect(requestedEffortLevel({ thinking: { level: 'high' } }, { highAsMax: false })).toBe('high')
+    expect(requestedEffortLevel({ reasoning_effort: 'high' })).toBe('extra_high')
+  })
+
+  it('applyReasoningEffort 用同一口径写进 custom_model', () => {
+    const config = { support_thinking: true, options: ['light', 'high', 'extra_high'] }
+    const [, level] = applyReasoningEffort({ reasoning_effort_config: config }, { reasoning_effort: 'high' }, { highAsMax: false })
+    expect(level).toBe('high')
+    const [, level2] = applyReasoningEffort({ reasoning_effort_config: config }, { reasoning_effort: 'max' }, { highAsMax: false })
+    expect(level2).toBe('extra_high')
+  })
+})
+
 describe('rawRequestedEffort：客户端真发的那个词（诊断用）', () => {
   it('原样返回，不做归一化 —— 证明「上游收到的原始值」', () => {
     expect(rawRequestedEffort({ reasoning_effort: 'high' })).toBe('high')

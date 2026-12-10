@@ -18,7 +18,7 @@ import { contextWindowListing, maxOutputTokensListing } from '../model-context-c
 import {
   exchangeToken,
   fetchCheckinStatus,
-  fetchTraeModels,
+  fetchTraeModelsForFunctions,
   fetchUserEntUsage,
   fetchUserEntUsageDetails,
   getUserInfo,
@@ -461,7 +461,9 @@ async function fetchTraeModelsCached(env: Env, provider: Provider): Promise<{ en
   const account = accounts.length > 0 ? await pickTraeAccount(env, provider.id, accounts, new Set()) : null
   if (account) {
     try {
-      const infos = await fetchTraeModels(account)
+      // 三组 function 一起拉：目录按作用域隔离，只读一组会让面板缺掉另外两组的独占模型
+      //（用户看到的是「客户端明明有这个模型，网关列表里没有」）。合并后每条带 endpoint 标注。
+      const infos = await fetchTraeModelsForFunctions(account)
       if (infos.length > 0) {
         try {
           await env.KV.put(modelsKey(provider.id), JSON.stringify({ models: infos, fetchedAt: now }))
@@ -486,6 +488,9 @@ async function fetchTraeModelsCached(env: Env, provider: Provider): Promise<{ en
  * workbuddy2api 32a3c13 同口径）：远端实测值（max_input_tokens/max_output_tokens）
  * 权威 → 知识表 → context_length 1M 兜底 / max_output_tokens 省略。
  * 上游零值不再透出假 131072（会误导 Codex/ZCode 等按 context_length 提前截断丢上下文）。
+ *
+ * 另带 `endpoint` / `endpoints`：目录按 function 作用域隔离，不标来源的话
+ * 「列表里有、调用 4001」永远解释不清（见 `TraeModelInfo.endpoint`）。
  */
 export function toOpenAIModelEntries(infos: TraeModelInfo[]): Array<Record<string, any>> {
   return infos.map((mi) => {
@@ -498,6 +503,8 @@ export function toOpenAIModelEntries(infos: TraeModelInfo[]): Array<Record<strin
     }
     const maxOut = maxOutputTokensListing(mi.id, mi.maxTokens)
     if (maxOut !== null) entry.max_output_tokens = maxOut
+    if (mi.endpoint) entry.endpoint = mi.endpoint
+    if (Array.isArray(mi.endpoints) && mi.endpoints.length > 0) entry.endpoints = mi.endpoints
     return entry
   })
 }

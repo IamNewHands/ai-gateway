@@ -149,11 +149,11 @@ describe('管理页内联脚本语法（pages.ts 模板转义铁律 #5）', () =
 })
 
 /**
- * 抽取客户端「7 天内到期」判定纯函数块（WB_EXPIRY_BEGIN/END 标记之间），
+ * 抽取客户端「3 天内到期」判定纯函数块（WB_EXPIRY_BEGIN/END 标记之间），
  * 用桩 escapeHtml 实例化后直接跑行为断言。
  *
  * 为什么要单独跑：这段是后端挑号规则（src/credit-expiry.ts：CST 墙钟解释 + remain>0 +
- * 7 天窗口含边界）在浏览器侧的镜像。只做"存在性 + 语法"检查的话，口径漂移
+ * 3 天窗口含边界）在浏览器侧的镜像。只做"存在性 + 语法"检查的话，口径漂移
  * （比如把窗口写成 3 天、把 remain 判定漏掉）在 UI 上完全看不出来，但徽章会误导使用者。
  */
 function wbExpiryApi(html: string): any {
@@ -162,7 +162,7 @@ function wbExpiryApi(html: string): any {
   if (!m) throw new Error('未找到 WB_EXPIRY 标记块：客户端到期判定块被删除或改名了？')
   const factory = new Function(
     'escapeHtml',
-    m[1] + '\nreturn { wbParseCstWallClock, wbPackExpiring7d, wbPackExpireHtml, wbExpiringBadge, wbPackageDisplayList, traePackDisplayList, WB_EXPIRY_WINDOW_MS }'
+    m[1] + '\nreturn { wbParseCstWallClock, wbPackExpiring7d, wbPackExpireHtml, wbExpiringBadge, wbPackageDisplayList, traePackDisplayList, WB_EXPIRY_WINDOW_MS, WB_EXPIRY_LABEL }'
   )
   return factory((s: unknown) => String(s))
 }
@@ -180,7 +180,7 @@ function packageRenderApi(html: string) {
   const boxes = new Map([['wbp-acc-workbuddy', wbBox], ['qdp-acc-qoder', qoderBox]])
   const factory = new Function(
     'document', 'escapeHtml', 'escapeJsAttr', 'preferAutoOption', 'preferBarHtml', 'poolToggleBtn', 'toggleCollapse', 'wb',
-    'const { wbPackExpiring7d, wbExpiringBadge, wbPackExpireHtml, wbPackageDisplayList, traePackDisplayList } = wb;\n' +
+    'const { wbPackExpiring7d, wbExpiringBadge, wbPackExpireHtml, wbPackageDisplayList, traePackDisplayList, WB_EXPIRY_LABEL } = wb;\n' +
     definitions + '\nreturn { renderOauthPoolAccounts, renderQoderPoolAccounts, traePackDetailHtml };'
   )
   const api = factory(
@@ -843,7 +843,7 @@ describe('WorkBuddy 面板「即将到期」标记（客户端口径 = 后端挑
     expect(Number.isNaN(api.wbParseCstWallClock(undefined))).toBe(true)
   })
 
-  it('窗口 7 天含边界；8 天外、长期、已用尽、已过期都不计入', async () => {
+  it('窗口 3 天含边界；窗口外、长期、已用尽、已过期都不计入', async () => {
     const api = wbExpiryApi(await render([traeProvider()]))
     const now = Date.now()
     const soon = api.wbPackExpiring7d([
@@ -854,25 +854,25 @@ describe('WorkBuddy 面板「即将到期」标记（客户端口径 = 后端挑
       pkg(-1 * DAY, { name: 'expired' }),                       // 已过期
     ], now)
     expect(soon.map((p: any) => p.name)).toEqual(['soon'])
-    // 边界：正好 7 天（略减 1 分钟抵消取整）仍算窗口内
+    // 边界：正好落在窗口边界（略减 1 分钟抵消取整）仍算窗口内
     const edge = api.wbPackExpiring7d([pkg(api.WB_EXPIRY_WINDOW_MS - 60_000, { name: 'edge' })], now)
     expect(edge).toHaveLength(1)
   })
 
   it('按到期升序返回，徽章显示数量与最早到期包的信息', async () => {
     const api = wbExpiryApi(await render([traeProvider()]))
-    const pkgs = [pkg(5 * DAY, { name: 'later' }), pkg(1 * DAY, { name: 'sooner' })]
+    const pkgs = [pkg(2.5 * DAY, { name: 'later' }), pkg(1 * DAY, { name: 'sooner' })]
     const soon = api.wbPackExpiring7d(pkgs)
     expect(soon.map((p: any) => p.name)).toEqual(['sooner', 'later'])
     const badge = api.wbExpiringBadge(pkgs)
-    expect(badge).toContain('⏳ 2 个包 7 天内到期')
+    expect(badge).toContain('⏳ 2 个包 3 天内到期')
     expect(badge).toContain('sooner')
     // 无待救积分（长期 + 已用尽）→ 不渲染徽章
     expect(api.wbExpiringBadge([pkg(null), pkg(1 * DAY, { size: 5, used: 5 })])).toBe('')
     expect(api.wbExpiringBadge(undefined)).toBe('')
   })
 
-  it('到期时间单元格四态：长期 / 已过期 / 7 天内琥珀+优先消耗 / 更远期无色', async () => {
+  it('到期时间单元格四态：长期 / 已过期 / 窗口内琥珀+优先消耗 / 更远期无色', async () => {
     const api = wbExpiryApi(await render([traeProvider()]))
     expect(api.wbPackExpireHtml('')).toContain('长期')
     expect(api.wbPackExpireHtml(pkg(-1 * DAY).expireAt)).toContain('已过期')
@@ -901,7 +901,7 @@ describe('WorkBuddy 面板「即将到期」标记（客户端口径 = 后端挑
     expect(js).toContain('wbExpiringBadge(pkgs)')
     expect(js).toContain('wbPackExpireHtml(p.expireAt)')
     // 静态说明文案已声明新规则
-    expect(html).toContain('7 天内到期的积分优先消耗')
+    expect(html).toContain('3 天内到期的积分优先消耗')
   })
 
   it('展示列表：已用完的包被隐藏，快到期的排最上面（两个面板同口径）', async () => {
@@ -1025,7 +1025,7 @@ describe('WorkBuddy 面板「即将到期」标记（客户端口径 = 后端挑
     expect(output).toContain('有效Work包')
     expect(output).toContain('已过期或用完 2 个已隐藏')
     expect(output).toContain('积分明细（1 个包 · 可用 270 / 总额 300）') // 展示过滤不改上游汇总
-    expect(output).toContain('1 个 7 天内到期')
+    expect(output).toContain('1 个 3 天内到期')
     const allHidden = api.traePackDetailHtml('u1', [expired, workExpired], 0, 0)
     expect(allHidden).toContain('2 个包已全部过期或用完')
     expect(allHidden).not.toContain('<table')
@@ -1047,7 +1047,7 @@ describe('WorkBuddy 面板「即将到期」标记（客户端口径 = 后端挑
   /**
    * Qoder 池的账号行也接上同一套到期渲染（2026-10-02）。
    * 只断言「页面里有这些函数」是不够的：函数全局存在、而 Qoder 卡片仍在用旧的纯文本渲染，
-   * 面板照样能跑、语法照样合法，但「到期天数」和「⏳ 7 天内到期」在 Qoder 上永远不出现。
+   * 面板照样能跑、语法照样合法，但「到期天数」和「⏳ 3 天内到期」在 Qoder 上永远不出现。
    * 所以这里把 renderQoderPoolAccounts 的函数体抠出来，逐项确认它真的用了这些口径。
    */
   it('Qoder 池账号行真的用了同一套到期渲染（函数体级断言，防「函数在但没接上」）', async () => {
@@ -1067,7 +1067,7 @@ describe('WorkBuddy 面板「即将到期」标记（客户端口径 = 后端挑
     expect(body).toContain("'qdpkg-'")
     expect(body).toContain("querySelectorAll('[data-pkg]')")
     // 静态说明文案已声明新规则
-    expect(html).toContain('7 天内到期的积分优先消耗')
+    expect(html).toContain('3 天内到期的积分优先消耗')
     expect(html).toContain('额度包明细')
     // 任务1 的修复也要在文案里说明（签到成功清禁用，避免用户以为要重新登录）
     expect(html).toContain('签到成功也一并清除')
@@ -1310,13 +1310,13 @@ describe('厂商预设下拉必须包含 deepseek-app（添加入口不可缺失
 })
 
 /**
- * 概览顶部「7 天内到期积分」明细卡（替代原「已配置 / 存储 Cloudflare KV」展示格）。
+ * 概览顶部「3 天内到期积分」明细卡（替代原「已配置 / 存储 Cloudflare KV」展示格）。
  *
  * 为什么直接跑客户端代码：这块是**异步渲染**的——服务端只给空容器，行由
  * loadOverviewKpi 拉 /admin/api/overview 后写进去。语法检查与「函数存在」断言都看不出
  * 「接口字段名写错 / 容器 id 对不上 / 空态没兜底」这类错，而那正是用户唯一能看见的部分。
  */
-describe('概览「7 天内到期积分」明细卡（DOM 替身驱动客户端渲染）', () => {
+describe('概览「3 天内到期积分」明细卡（DOM 替身驱动客户端渲染）', () => {
   /** 抠出 loadOverviewKpi IIFE，注入 document/fetch 替身跑一遍，返回被写入的元素。 */
   async function runKpi(payload: unknown) {
     const js = inlineScripts(await render([traeProvider()])).join('\n')
@@ -1367,7 +1367,7 @@ describe('概览「7 天内到期积分」明细卡（DOM 替身驱动客户端�
     expect(html).toContain('1 天后')
     expect(html).toContain('3 天后')
     // 表头给出跨渠道合计与最早到期
-    expect(html).toContain('7 天内到期积分')
+    expect(html).toContain('3 天内到期')
     expect(html).toContain('共 2 个渠道')
     expect(html).toContain('合计 170')
   })
@@ -1398,7 +1398,7 @@ describe('概览「7 天内到期积分」明细卡（DOM 替身驱动客户端�
     const els = await runKpi(data({ windowDays: 7, total: 0, soonestAt: null, channels: [] }))
     const html = els['overview-expiring'].innerHTML
     expect(els['overview-expiring'].hidden).toBe(false)
-    expect(html).toContain('7 天内到期积分')
+    expect(html).toContain('3 天内到期')
     expect(html).toContain('暂无')
     expect(html).not.toContain('admin-expiring__row')
   })
@@ -1424,7 +1424,7 @@ describe('概览「7 天内到期积分」明细卡（DOM 替身驱动客户端�
 
 /**
  * 账号池「首选账号」：三个池（WorkBuddy / Qoder / TRAE）共用同一份下拉与保存实现，
- * 且「自动挑选」的文案必须写出真实规则（7 天内到期的积分优先）。
+ * 且「自动挑选」的文案必须写出真实规则（3 天内到期的积分优先）。
  *
  * 为什么要盯文案：TRAE 面板曾经写「自动挑选（按可用积分）」，而实际挑号是两段式
  * ——读文案的人会以为网关只比积分高低，从而得出「这个池不救快过期的额度」的错误结论。
@@ -1455,16 +1455,17 @@ describe('账号池「首选账号」：三个池同一交互与文案', () => {
     expect(html).toContain('X-Qoder-Account')
   })
 
-  it('三个池都走共享实现，自动挑选文案统一写明「7 天内到期的积分优先」', async () => {
+  it('三个池都走共享实现，自动挑选文案统一写明「3 天内到期的积分优先」', async () => {
     const js = inlineScripts(await render([traeProvider(), qoderProviderUi()])).join('\n')
     for (const prefix of ['wbp', 'qdp', 'trae']) {
       expect(js, `${prefix} 池没有接上共享的首选账号控件`).toContain(`preferBarHtml('${prefix}'`)
     }
-    expect(js).toContain('自动挑选（7 天内到期的积分优先）')
+    // 天数由窗口常量派生（Math.round(WB_EXPIRY_WINDOW_MS / 86400000)），故断言拼接形态而非字面量
+    expect(js).toContain("自动挑选（' + Math.round(WB_EXPIRY_WINDOW_MS / 86400000) + ' 天内到期的积分优先）")
     // 旧的误导文案不得残留（与实际的两段式挑号不符）
     expect(js).not.toContain('自动挑选（按可用积分）')
     // tooltip 要讲清「指定压过自动」与「自动时窗口内优先」两件事
-    expect(js).toContain('留空 = 自动挑选：池内有 7 天内到期且仍有剩余的积分时只在其中挑')
+    expect(js).toContain("留空 = 自动挑选：池内有 ' + Math.round(WB_EXPIRY_WINDOW_MS / 86400000) + ' 天内到期且仍有剩余的积分时只在其中挑")
   })
 
   it('保存后按服务端结果回显，并各自重取自己的池（三个 reload 都要传对）', async () => {
@@ -1479,7 +1480,7 @@ describe('账号池「首选账号」：三个池同一交互与文案', () => {
 
   it('TRAE 面板说明写明双通道各自按自己的包判到期（不混用）', async () => {
     const html = await render([traeProvider()])
-    expect(html).toContain('两个通道各自按「7 天内到期且有剩余的权益包」优先')
+    expect(html).toContain('两个通道各自按「3 天内到期且有剩余的权益包」优先')
     expect(html).toContain('SOLO 只看通用包、Work 只看 Work 包')
   })
 })
