@@ -132,6 +132,39 @@ describe('TRAE 导出账号 JSON：字段形态与样例一致', () => {
     expect(r.body.data[0].domain).toBe('https://api.trae.ai')
     expect(r.body.data[0].auth_raw.auth.userRegion).toBe('US')
   })
+
+  // CodeQL #137（js/incomplete-url-substring-sanitization）：domain 标签曾用 includes 判定，
+  // 于是 `trae.cn.evil.com` 会因为「含 trae.cn」被当成国内站、`trae.com.cn.evil.com`
+  // 会因为「含 trae.com 且不含 trae.com.cn」被当成国际站。标签来源是用户粘贴的登录回调，
+  // 属不可信输入，必须按 hostname 的点边界比对。
+  it('后缀拼接的伪造标签既不算国内站也不算国际站（回落 CN 默认）', async () => {
+    const { env } = makeEnv()
+    await setProviders(env, [traeProvider()])
+    await saveTraeAccount(env, 'trae', storedAccount('u1', { domain: 'trae.cn.evil.com' }))
+    await saveTraeAccount(env, 'trae', storedAccount('u2', { domain: 'trae.com.cn.evil.com' }))
+    const app = makeApp()
+
+    const r = await getJson(app, '/admin/api/trae/trae/export', env)
+    const byUid = new Map(r.body.data.map((x: any) => [x.uid, x]))
+
+    // 既不是 api.trae.ai（国际站）也不是被当成「含 trae.cn」的国内站——
+    // 关键是不能因为子串命中就把它抬成国际站（US 区域）或误判成官方 CN 域。
+    expect((byUid.get('u1') as any).domain).toBe('https://api.trae.cn')
+    expect((byUid.get('u1') as any).auth_raw.auth.userRegion).toBe('CN')
+    expect((byUid.get('u2') as any).domain).toBe('https://api.trae.cn')
+    expect((byUid.get('u2') as any).auth_raw.auth.userRegion).toBe('CN')
+  })
+
+  it('裸域与带 scheme 的标签判定一致（trae.ai / api.trae.ai 都算国际站）', async () => {
+    const { env } = makeEnv()
+    await setProviders(env, [traeProvider()])
+    await saveTraeAccount(env, 'trae', storedAccount('u1', { domain: 'api.trae.ai' }))
+    const app = makeApp()
+
+    const r = await getJson(app, '/admin/api/trae/trae/export', env)
+    expect(r.body.data[0].domain).toBe('https://api.trae.ai')
+    expect(r.body.data[0].auth_raw.auth.userRegion).toBe('US')
+  })
 })
 
 describe('TRAE 导出账号 JSON：覆盖面与失败路径', () => {

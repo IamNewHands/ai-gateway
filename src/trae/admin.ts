@@ -45,6 +45,7 @@ import {
 import { isTraeProvider } from './proxy'
 import type { TraeAccount, TraeCheckinResult, TraeLoginState, TraeModelInfo, TraeAccountStatus, TraeEntPackInfo } from './types'
 import { writeLog } from '../admin'
+import { urlHostIsOrSubdomain } from '../url-host'
 import { MAX_ADMIN_REQUEST_BYTES, readOptionalJSONLimited } from '../request-body'
 
 // ===== 工具 =====
@@ -696,7 +697,9 @@ export async function handleTraeExport(c: Context<AppEnv>) {
       continue // 损坏行跳过：导不出的行不该让整份导出失败
     }
     const host = traeExportHost(account)
-    const intl = !host.includes('trae.cn') && !host.includes('trae.com.cn')
+    // 国际站判定必须按 hostname 的域边界比对：`host.includes('trae.cn')` 会让
+    // `https://api.trae.cn.evil.com` 判成国内站（CodeQL js/incomplete-url-substring-sanitization #137）。
+    const intl = !urlHostIsOrSubdomain(host, 'trae.cn') && !urlHostIsOrSubdomain(host, 'trae.com.cn')
     const sec = account.expiresAt > 0 ? account.expiresAt : 0
     records.push({
       access_token: account.accessToken,
@@ -744,10 +747,11 @@ export async function handleTraeExport(c: Context<AppEnv>) {
 function traeExportHost(a: TraeAccount): string {
   const host = (a.apiHost || '').trim().replace(/\/+$/, '')
   if (/^https?:\/\//i.test(host)) return host
-  const d = (a.domain || '').toLowerCase()
-  // 'trae.com.cn' 是 CN 的 OAuth 域，不能因为含 'trae.com' 就判成国际站
-  if (d.includes('trae.ai')) return 'https://api.trae.ai'
-  if (d.includes('trae.com') && !d.includes('trae.com.cn')) return 'https://api.trae.ai'
+  // 标签判定走 hostname 精确/子域比对，不用子串：'trae.ai' 与 'trae.com' 都以 'trae.' 开头，
+  // 子串写法连 `xtraefoo`、`trae.com.cn.evil.com` 都会命中（CodeQL #137）。
+  // 'trae.com.cn' 是 CN 的 OAuth 域，不能因为含 'trae.com' 就判成国际站。
+  if (urlHostIsOrSubdomain(a.domain, 'trae.ai')) return 'https://api.trae.ai'
+  if (urlHostIsOrSubdomain(a.domain, 'trae.com') && !urlHostIsOrSubdomain(a.domain, 'trae.com.cn')) return 'https://api.trae.ai'
   return 'https://api.trae.cn'
 }
 /** 静态模型 id 表（面板预设下拉用，避免 UI 硬编码）。 */
