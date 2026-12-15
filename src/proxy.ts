@@ -57,6 +57,7 @@ import {
   recordOauthModelCost,
   pickOauthAccount,
   refreshOauthPoolAccount,
+  describeOauthPoolUnavailable,
   resolveOauthCooldown,
   seedOauthPoolFromSingle,
   readOauthPool,
@@ -3191,7 +3192,13 @@ async function proxyOAuthRequestPooledCore(
     }
   }
 
-  throw new Error('no healthy account (cooling/disabled)' + (lastErr ? ': ' + lastErr.message : ''))
+  // 一个号都没真正请求过（lastErr 为空）时，只写 "cooling/disabled" 会把排查引向账号状态——
+  // 而真实原因常是**模型级 6004 冷却**或**在途占满**（面板这两项都不显示/显示为绿色）。
+  // 附上逐账号排除原因，让这条 503 自己说明是谁被什么挡住。
+  const poolDiag = lastErr
+    ? ''
+    : ' [' + (await describeOauthPoolUnavailable(c.env, provider.id, { reqModel, isInFlightFull: isFull })) + ']'
+  throw new Error('no healthy account (cooling/disabled)' + poolDiag + (lastErr ? ': ' + lastErr.message : ''))
 }
 
 /** WorkBuddy 多账号池 OpenAI 转发入口（透传/聚合 + 错误 JSON）。 */

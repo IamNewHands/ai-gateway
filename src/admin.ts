@@ -54,6 +54,7 @@ import { isM365Provider, M365_MODELS, testM365Model } from './m365/proxy'
 import { isZcodeProvider, testZcodeModel, buildZcodeHeaders, ZCODE_MODELS, fetchZcodeModels } from './zcode/proxy'
 import { injectWorkbuddyChatHeaders, ensureGlobalFallbackSystem, isAccountBanned } from './workbuddy-upstream'
 import { probeWorkbuddyModelCatalogForProvider, __resetWorkbuddyCatalogCacheForTests } from './workbuddy-models'
+import { inFlightOf, resolveMaxInFlight, resolveMaxInFlightGlobal } from './workbuddy-inflight'
 import { isKukuProvider, isKukuRequest, testKukuModel } from './kuku/proxy'
 import { probeKukuNetwork } from './kuku/probe'
 import { startKukuQrLogin, pollKukuQrLogin } from './kuku/qr'
@@ -1813,7 +1814,23 @@ export async function handleOAuthStatus(c: Context<AppEnv>) {
   // WorkBuddy 多账号池：返回池账号状态（脱敏）供面板展示
   if (isOAuthPoolProvider(provider)) {
     try { await seedOauthPoolFromSingle(c.env, id) } catch { /* ignore */ }
-    data.pool = await listOauthPoolStatus(c.env, id)
+    const wbPool = await listOauthPoolStatus(c.env, id)
+    // 在途观测（2026-12-15）：单号并发上限（默认 3，global 域可单独配）是挑号的**静默排除**条件——
+    // 池里只剩 1 个可用号时，并发一高整池就 503，而面板全绿看不出原因。这里把当前在途数
+    // 与生效上限一并下发，面板按「在途 N/上限」显示。运行态内存值（跨 isolate 各自记账），仅作观测。
+    const poolSnapshot = await readOauthPool(c.env, id)
+    data.pool = wbPool.map((row) => {
+      const uid = String(row.uid || '')
+      const acc = poolSnapshot.find((x) => x.uid === uid)
+      const realm = acc?.token?.access_token ? detectTokenRealm(acc.token.access_token) : null
+      const limit = resolveMaxInFlight(provider)
+      const limitGlobal = resolveMaxInFlightGlobal(provider)
+      return {
+        ...row,
+        inFlight: inFlightOf(id, uid),
+        inFlightLimit: realm === 'global' && limitGlobal > 0 ? limitGlobal : limit,
+      }
+    })
     data.preferUid = provider.preferOauthUid || ''
   }
   // QoderWork 多账号池：返回池账号状态（脱敏）供面板展示

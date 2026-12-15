@@ -16,6 +16,7 @@ import {
   listModelCooldowns,
   hasModelCooldown,
   listOauthPoolStatus,
+  describeOauthPoolUnavailable,
   __resetOauthPoolRuntimeForTests,
   __resetOauthModelCostsForTests,
   reenableOauthIfCredits,
@@ -246,6 +247,21 @@ describe('全冷却兜底（allowCoolingFallback，对齐 workbuddy2api pickEarl
     expect(second!.uid).toBe('a')
   })
 
+  it('模型级冷却号也参与兜底（2026-12-15：唯一可用号被 6004 冷却时不再整池 503）', async () => {
+    const pid = PROVIDER + '-fb-model'
+    const now = Date.now()
+    const kv2 = makeKV(pid, [
+      makeAccount('m', { state: { credits: 10, disabled: false, until: 0, errCount: 0, softRateModels: { 'deepseek-v4-flash': { until: now + 30000, resetAt: now + 30000, reason: '6004' } } } }),
+    ])
+    // 账号级无冷却 → 旧实现把它当成「无冷却」跳过，兜底返回 null → 上游 503
+    const acc = await pickOauthAccount(kv2.env, pid, new Set(), undefined, { allowCoolingFallback: true, reqModel: 'deepseek-v4-flash', rng: RNG_ZERO })
+    expect(acc).toBeTruthy()
+    expect(acc!.uid).toBe('m')
+    // 其他模型不受该冷却影响，照常是健康候选
+    const other = await pickOauthAccount(kv2.env, pid, new Set(), undefined, { allowCoolingFallback: true, reqModel: 'deepseek-v4-pro', rng: RNG_ZERO })
+    expect(other!.uid).toBe('m')
+  })
+
   it('未开启兜底时返回 null（既有行为不变）', async () => {
     const pid = PROVIDER + '-fb4'
     const now = Date.now()
@@ -265,6 +281,34 @@ describe('全冷却兜底（allowCoolingFallback，对齐 workbuddy2api pickEarl
     ])
     const acc = await pickOauthAccount(kv2.env, pid, new Set(), undefined, { allowCoolingFallback: true, rng: RNG_ZERO })
     expect(acc!.uid).toBe('healthy')
+  })
+})
+
+describe('503 归因（describeOauthPoolUnavailable）：面板全绿也要说清是谁被什么挡住', () => {
+  it('逐账号说明：已禁用 / 账号冷却 / 模型冷却 / 在途占满', async () => {
+    const pid = PROVIDER + '-diag'
+    const now = Date.now()
+    const kv2 = makeKV(pid, [
+      makeAccount('off', { enabled: false }),
+      makeAccount('cold', { state: { credits: 10, disabled: false, until: now + 60000, errCount: 0, reason: '429 rate limit' } }),
+      makeAccount('mrate', { state: { credits: 10, disabled: false, until: 0, errCount: 0, softRateModels: { 'deepseek-v4-flash': { until: now + 30000, resetAt: now + 30000, reason: '6004' } } } }),
+      makeAccount('busy', { state: { credits: 10, disabled: false, until: 0, errCount: 0 } }),
+    ])
+    const text = await describeOauthPoolUnavailable(kv2.env, pid, {
+      reqModel: 'deepseek-v4-flash',
+      isInFlightFull: (uid) => uid === 'busy',
+    })
+    expect(text).toContain('pool=4 可用=0')
+    expect(text).toContain('off: 已禁用')
+    expect(text).toContain('cold: 账号冷却')
+    expect(text).toContain('mrate: 模型冷却')
+    expect(text).toContain('deepseek-v4-flash')
+    expect(text).toContain('busy: 在途占满')
+  })
+
+  it('空池单独成句（不输出空的原因列表）', async () => {
+    const kv2 = makeKV(PROVIDER + '-diag-empty')
+    expect(await describeOauthPoolUnavailable(kv2.env, PROVIDER + '-diag-empty')).toContain('pool empty')
   })
 })
 

@@ -331,6 +331,23 @@ export function isModelCooled(st: OAuthPoolState | undefined, now: number, reqMo
   return true
 }
 
+/**
+ * 该账号对指定模型的冷却截止时刻（epoch ms；无记录/已过期 → 0）。
+ *
+ * 与 isModelCooled 的区别：这里返回**时刻**而非布尔，供全冷却兜底按「谁先恢复」排序
+ * （模型级冷却不写账号级 until，只看 until 会把模型冷却号当成「无冷却」而漏判）。
+ */
+export function modelCooldownUntil(st: OAuthPoolState | undefined, now: number, reqModel?: string): number {
+  if (!st || !reqModel) return 0
+  migrateLegacySoftRate(st)
+  const rec = st.softRateModels?.[reqModel]
+  if (!rec || !rec.until || rec.until <= now) {
+    if (rec) delete st.softRateModels![reqModel]
+    return 0
+  }
+  return rec.until
+}
+
 /** 该账号是否处于「6004 模型级冷却」形态（存在任一未过期条目）。 */
 export function hasModelCooldown(st: OAuthPoolState | undefined, now: number): boolean {
   if (!st?.softRateModels) return false
@@ -702,7 +719,7 @@ export async function pickOauthAccount(
         ? pickSoonestExpiry(providerId, expiring, now)
         : pickWeightedTop5(providerId, candidates, now, opts?.rng)
     } else if (opts?.allowCoolingFallback) {
-      chosen = pickEarliestCoolingFallback(pool, tried, now, opts?.isInFlightFull)
+      chosen = pickEarliestCoolingFallback(pool, tried, now, opts?.isInFlightFull, reqModel)
     }
   }
 
@@ -801,12 +818,19 @@ function pickWeightedTop5(
  * 分级排除：禁用（enabled=false / state.disabled）永不参与；余额耗尽类硬冷却号（HARD_COOL_REASON_RE）
  * 不参与——调了必 402，等签到恢复；尊重 tried（轮转时换下一个最早到期者）；
  * 在途占满者同样跳过（源实现 pickEarliestExpiryLocked 也做 inFlightFull 过滤）。
+ *
+ * **模型级冷却号参与顶班**（2026-12-15）：只按账号级 `until` 判定时，唯一可用号若正处
+ * 6004 模型冷却，兜底视其为「无冷却」直接跳过 → 整池报 503「no healthy account」，
+ * 而面板仍显示绿色（面板的冷却徽章只读账号级 until）。让冷却号顶班后，请求会真的打到
+ * 上游：能通就成功，仍被限流则按 model_rate 分支回 429 + 重置时刻——比一句误导性 503 有用。
+ * 排序仍按「谁先恢复」：账号级与模型级取较早者。
  */
 function pickEarliestCoolingFallback(
   pool: OAuthPool,
   tried: Set<string>,
   now: number,
-  isInFlightFull?: (uid: string, account?: OAuthPoolAccount) => boolean
+  isInFlightFull?: (uid: string, account?: OAuthPoolAccount) => boolean,
+  reqModel?: string
 ): OAuthPoolAccount | null {
   let best: OAuthPoolAccount | null = null
   let bestUntil = 0
@@ -816,9 +840,14 @@ function pickEarliestCoolingFallback(
     if (isInFlightFull?.(a.uid, a)) continue
     const st = a.state
     if (!st || st.disabled) continue
-    const until = st.until || 0
-    if (until <= now) continue
     if (HARD_COOL_REASON_RE.test(st.reason || '')) continue
+    const accountUntil = st.until || 0
+    const modelUntil = modelCooldownUntil(st, now, reqModel)
+    // 两类冷却各自计时：谁更早恢复谁先顶班（无冷却记录的维度记 0，不参与取小）
+    const until = accountUntil > now && modelUntil > 0
+      ? Math.min(accountUntil, modelUntil)
+      : (accountUntil > now ? accountUntil : modelUntil)
+    if (until <= now) continue
     if (!best || until < bestUntil) {
       best = a
       bestUntil = until
@@ -1281,4 +1310,43 @@ export async function listOauthPoolStatus(env: Env, providerId: string): Promise
     modelCosts: listOauthModelCosts(now, providerId).filter((r) => r.uid === a.uid),
     tokenMask: a.token?.access_token ? `${a.token.access_token.slice(0, 8)}••••${a.token.access_token.slice(-6)}` : '',
   }))
+}
+
+/**
+ * 503 归因：一个号都没真正请求过时，逐账号说明它为何被挑号排除。
+ *
+ * 为什么必须有：面板的「无冷却」只读账号级 `until`，而挑号还会因**模型级 6004 冷却**、
+ * 在途占满、硬冷却（余额）排除账号——三者在面板上都可能是绿色，线上却整池不可用。
+ * 2026-12-15 现场：国际版两个号被 11140 禁用 + 唯一可用号正处模型冷却 → 503 只说
+ * "no healthy account (cooling/disabled)"，排查全指向账号状态。把真实排除原因写进错误体，
+ * 下次复现直接自证。
+ */
+export async function describeOauthPoolUnavailable(
+  env: Env,
+  providerId: string,
+  opts?: { reqModel?: string; isInFlightFull?: (uid: string, account?: OAuthPoolAccount) => boolean },
+): Promise<string> {
+  const pool = await readOauthPool(env, providerId)
+  if (pool.length === 0) return 'pool empty（池内没有任何账号）'
+  const now = Date.now()
+  const reasons: string[] = []
+  for (const a of pool) {
+    if (!a) continue
+    const uid = a.uid || '?'
+    if (a.enabled === false) { reasons.push(`${uid}: 已禁用`); continue }
+    if (a.state?.disabled) { reasons.push(`${uid}: 自动判死(${a.state.reason || 'unknown'})`); continue }
+    const accountUntil = a.state?.until || 0
+    if (accountUntil > now) {
+      reasons.push(`${uid}: 账号冷却 ${formatRemaining(accountUntil - now)}(${a.state?.reason || ''})`)
+      continue
+    }
+    const modelUntil = modelCooldownUntil(a.state, now, opts?.reqModel)
+    if (modelUntil > 0) {
+      reasons.push(`${uid}: 模型冷却 ${formatRemaining(modelUntil - now)}(${opts?.reqModel})`)
+      continue
+    }
+    if (opts?.isInFlightFull?.(uid, a)) { reasons.push(`${uid}: 在途占满`); continue }
+    reasons.push(`${uid}: 挑号时未选中（异常，请报告）`)
+  }
+  return `pool=${pool.length} 可用=0 → ` + reasons.join('; ')
 }

@@ -2878,9 +2878,14 @@ function renderOauthPoolAccounts(id, accs, ciByUid, ciByNick, ciAccounts, prefer
       pkgHtml = '<div class="mu" style="margin-top:2px">权益包明细：' + pkgDisp.total + ' 个包已全部过期或用完</div>'
     }
     let line = 'uid=' + escapeHtml(a.uid) + (a.nickname ? '（' + escapeHtml(a.nickname) + '）' : '') + ' · 积分=' + (a.credits || 0) + wbExpiringBadge(pkgs)
-    // 冷却状态徽章（常显，对齐 TRAE「冷却至」列）：禁用（红）> 冷却中（琥珀）> 无冷却（绿）；详情 muted 文字跟随
+    // 冷却状态徽章（常显，对齐 TRAE「冷却至」列）：禁用（红）> 冷却中/模型冷却（琥珀）> 无冷却（绿）；详情 muted 文字跟随
     const coolBadge = isOff ? '<span class="bd bd-danger">已禁用</span>'
-      : (a.cooling ? '<span class="bd bd-warn">冷却中</span>' : '<span class="bd bd-on">无冷却</span>')
+      : (a.cooling ? '<span class="bd bd-warn">冷却中</span>'
+        // 账号级无冷却 ≠ 一定能用：请求模型可能正处 6004 模型级冷却（isOauthAccountHealthy 会排除它，
+        // 全冷却兜底也跳过它）。旧实现此时仍显示绿色「无冷却」，与线上 503 直接矛盾。
+        : ((Array.isArray(a.modelCooldowns) && a.modelCooldowns.some(function (mc) { return mc && mc.until > Date.now() }))
+          ? '<span class="bd bd-warn" title="账号本身健康，但请求的模型正在限额中（模型级冷却），换模型或等恢复">模型冷却</span>'
+          : '<span class="bd bd-on">无冷却</span>'))
     let coolDetail = ''
     if (isOff) coolDetail = a.reason ? '（' + escapeHtml(a.reason) + '）' : ''
     else if (a.cooling && a.until) coolDetail = ' 冷却至 ' + new Date(a.until).toLocaleString() + (a.remainingText ? '（剩 ' + escapeHtml(a.remainingText) + '）' : '') + (a.reason ? '（' + escapeHtml(a.reason) + '）' : '')
@@ -2893,7 +2898,13 @@ function renderOauthPoolAccounts(id, accs, ciByUid, ciByNick, ciAccounts, prefer
       const resetTimeStr = new Date(mc.resetAt || mc.until).toLocaleTimeString()
       modelRateBadge += ' <span class="bd bd-warn" title="模型 ' + escapeHtml(mc.model) + ' 限流至 ' + resetTimeStr + '">模型限流(' + escapeHtml(mc.model) + ')</span>'
     }
-    line += ' ' + coolBadge + modelRateBadge + '<span class="mu">' + coolDetail + '</span>'
+    // 在途徽章（仅在有并发时出现）：单号并发上限是挑号的静默排除条件，池小的时候它就是 503 的元凶。
+    // 缺省字段（旧服务端/其他池）不显示，避免把「未知」画成「0」。
+    let inFlightBadge = ''
+    if (typeof a.inFlight === 'number' && a.inFlight > 0) {
+      inFlightBadge = ' <span class="bd bd-info" title="该账号当前在途请求数 / 并发上限；占满时挑号会跳过它">在途 ' + a.inFlight + (typeof a.inFlightLimit === 'number' && a.inFlightLimit > 0 ? '/' + a.inFlightLimit : '') + '</span>'
+    }
+    line += ' ' + coolBadge + modelRateBadge + inFlightBadge + '<span class="mu">' + coolDetail + '</span>'
     if (a.tokenMask) {
       line += ' · <code class="mu" style="font-size:11px" title="已存储于网关 KV">Token: ' + escapeHtml(a.tokenMask) + '</code>'
     }
