@@ -89,6 +89,7 @@ import {
   isWafBlocked,
   parseRetryAfterMs,
   RETRY_AFTER_SANITY_MS,
+  describeHardCreditSource,
 } from './workbuddy-upstream'
 import {
   buildChatMeta,
@@ -2992,10 +2993,25 @@ async function proxyOAuthRequestPooledCore(
       const text = await response.text().catch(() => '')
       const kind = classifyWorkbuddyUpstreamError(response.status, text)
       switch (kind) {
-        case 'hard_credit':
-          // 余额/权益耗尽 → 硬冷却到次日 04:00（等签到恢复，签到后 credits>0 自动解冻）
-          await cooldownOauthAccountUntilTomorrow4AM(c.env, provider.id, account.uid, '余额不足')
+        case 'hard_credit': {
+          // 余额/权益耗尽 → 硬冷却到次日 04:00（等签到恢复，签到后 credits>0 自动解冻）。
+          //
+          // reason 必须带上**判定来源**（402 / 429+14018 / 业务码 1005 / 具体文案）：
+          // 旧实现一律写死 '余额不足'，面板上三种完全不同的原因长得一模一样。
+          // 2026-12-16 现场：uid=ed0ca52a 积分 2975 却显示「余额不足」+ 冷却到 04:00，
+          // 只凭面板无法判断是账号真没钱、还是判据把模型级答复误当余额耗尽。
+          // 文案仍含「余额」→ 继续被 HARD_COOL_REASON_RE 挡在全冷却兜底之外（语义不变）。
+          const reason = describeHardCreditSource(response.status, text)
+          await cooldownOauthAccountUntilTomorrow4AM(c.env, provider.id, account.uid, reason)
+          // 503 归因：日志里留下「谁被什么挡住」，而不是只留一个状态码。
+          try {
+            c.executionCtx.waitUntil(writeLog(c.env, 'warn',
+              `[${provider.name}] ${reqModel || ''} → 硬冷却 ${reason}`,
+              JSON.stringify({ providerId: provider.id, uid: account.uid, status: response.status, reason }).substring(0, 1000)
+            ))
+          } catch { /* log failure must not break */ }
           break
+        }
         case 'model_rate': {
           // 429 6004 模型级限流（切模型立即可用，对齐 workbuddy2api issue #31）。
           //
@@ -3316,6 +3332,13 @@ async function proxyOAuthRequestPooled(
       return c.json({ error: errorObj }, err.status as any)
     }
     logOAuthRequest(c, provider, model, subPath, forwardBody, 503)
+    // 503 必须自证原因：挑号全被排除时，池诊断（谁因什么被挡）才是排查起点。
+    // 旧实现只写状态码 + 请求体摘要，日志里看不到账号/原因，排查只能反推。
+    try {
+      c.executionCtx.waitUntil(writeLog(c.env, 'error',
+        `[${provider.name}] ${model} → 503 ${(err as Error).message || 'unknown'}`.substring(0, 300)
+      ))
+    } catch { /* log failure must not break */ }
     return c.json({
       error: { message: `OAuth 账号池无可用账号：${(err as Error).message || '未知错误'}`, type: 'no_healthy_account' },
     }, 503)
@@ -3984,6 +4007,12 @@ async function handleAnthropicMessagesInner(c: Context<AppEnv>) {
               error: errorObj,
             }, e.status as any)
           }
+          // 503 必须自证原因（与 OpenAI 入口同一口径）：池诊断写进日志，面板之外也能查。
+          try {
+            c.executionCtx.waitUntil(writeLog(c.env, 'error',
+              `[${provider.name}] ${model} → 503 ${(e as Error).message || 'unknown'}`.substring(0, 300)
+            ))
+          } catch { /* log failure must not break */ }
           return c.json({
             type: 'error',
             error: { type: 'no_healthy_account', message: 'OAuth 账号池无可用账号：' + ((e as Error).message || '') },

@@ -53,6 +53,7 @@ import {
   isWafBlocked,
   hasBusinessEnvelope,
   normalizeWorkbuddyImageURL,
+  describeHardCreditSource,
 } from './workbuddy-upstream'
 
 describe('classifyWorkbuddyUpstreamError 错误分类（移植 workbuddy2api Classify）', () => {
@@ -71,9 +72,20 @@ describe('classifyWorkbuddyUpstreamError 错误分类（移植 workbuddy2api Cla
     expect(classifyWorkbuddyUpstreamError(502, 'all credits exhausted, please recharge')).toBe('hard_credit')
   })
 
-  it('本仓既有检测保留：1005 / plan 关键词 → hard_credit（行为兼容）', () => {
-    expect(classifyWorkbuddyUpstreamError(400, 'code=1005 plan exhausted')).toBe('hard_credit')
+  it('权益耗尽语义仍判 hard_credit（1005 结构化业务码 / 耗尽短语）', () => {
+    // 2026-12-16 收窄：不再靠裸 'plan'/'1005' 子串，改为「耗尽语义 + 结构化业务码」
+    expect(classifyWorkbuddyUpstreamError(400, '{"code":1005,"msg":"plan exhausted"}')).toBe('hard_credit')
     expect(classifyWorkbuddyUpstreamError(400, 'your plan has ended')).toBe('hard_credit')
+    expect(classifyWorkbuddyUpstreamError(400, 'plan quota exceeded')).toBe('hard_credit')
+  })
+
+  it('**反例**（2026-12-16 现场）：含 plan 字样但不是余额耗尽 → 不硬冷却', () => {
+    // 旧实现裸 'plan' 子串命中 → hard_credit → 冷却到次日 04:00，
+    // 而账号实际还有几千积分（面板显示「余额不足」与积分自相矛盾）。
+    expect(classifyWorkbuddyUpstreamError(400, 'current plan does not support this model')).toBe('client')
+    expect(classifyWorkbuddyUpstreamError(400, 'this model is not available in your plan')).toBe('client')
+    // 裸 1005 数字片段（requestId / 时间戳）不再误命中
+    expect(classifyWorkbuddyUpstreamError(400, '{"requestId":"req-1005-abc"}')).toBe('client')
   })
 
   it('session 死亡关键词 → session_dead', () => {
@@ -2078,5 +2090,28 @@ describe('sanitize 指纹字面量字节快照护栏（移植 231a076）', () =>
     expect([...pair![1]].map((c) => c.charCodeAt(0))).toEqual([49, 49, 45, 49, 50, 56])
     // 逐码点确认目标串全 ASCII（无 U+200B / U+2011 之类）
     for (const ch of pair![1]) expect(ch.charCodeAt(0)).toBeLessThan(128)
+  })
+})
+
+describe('describeHardCreditSource 硬冷却判定来源（2026-12-16：面板不再一律写「余额不足」）', () => {
+  it('402 → 标注上游 402 计费桶', () => {
+    expect(describeHardCreditSource(402, '')).toContain('402')
+  })
+
+  it('429 + 14018 → 标注业务码，且保留「余额」关键词（HARD_COOL_REASON_RE 仍命中）', () => {
+    const reason = describeHardCreditSource(429, '{"code":14018,"msg":"Credits exhausted"}')
+    expect(reason).toContain('余额')
+    expect(reason).toContain('14018')
+  })
+
+  it('结构化 1005 → 标注业务码；耗尽短语 → 回显该短语', () => {
+    expect(describeHardCreditSource(400, '{"code":1005,"msg":"plan exhausted"}')).toContain('1005')
+    expect(describeHardCreditSource(400, 'your plan has ended')).toContain('plan has ended')
+  })
+
+  it('无已知判据时回落到状态码，仍带「余额」关键词', () => {
+    const reason = describeHardCreditSource(418, 'teapot')
+    expect(reason).toContain('余额')
+    expect(reason).toContain('418')
   })
 })

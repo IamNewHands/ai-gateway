@@ -1074,8 +1074,10 @@ describe('WorkBuddy 池化代理端到端（粘性 + 会话头族 + 协议头）
     const pool = JSON.parse(store.get(OAUTH_POOL_KV_PREFIX + PID)!) as Array<{ uid: string; state: { reason?: string; until?: number } }>
     const bad = pool.find((a) => a.uid === 'bad')!.state
     // 硬积分冷却：reason 含「余额不足」→ 被 oauth-pool 的 HARD_COOL_REASON_RE 挡在全冷却兜底之外
-    // （这正是本修复的目的：不再 60s 后被 pickEarliestCoolingFallback 顶班选中反复撞同一错误）
-    expect(bad.reason).toBe('余额不足')
+    // （这正是本修复的目的：不再 60s 后被 pickEarliestCoolingFallback 顶班选中反复撞同一错误）。
+    // 2026-12-16 起 reason 带判定来源（429+14018），面板据此区分 402 / 14018 / 文案误判。
+    expect(bad.reason).toContain('余额不足')
+    expect(bad.reason).toContain('14018')
     expect((bad.until || 0) - Date.now()).toBeGreaterThan(60 * 60 * 1000)
     // 健康号未被牵连（无冷却）
     const good = pool.find((a) => a.uid === 'good')!.state

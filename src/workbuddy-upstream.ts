@@ -40,8 +40,13 @@ export type WorkbuddyErrorKind =
 
 /**
  * 余额不足关键词（小写比较 + 原文比较双通道，对齐 workbuddy2api hardMarkers）。
- * 另保留本仓既有的 '1005'（CodeBuddy plan 权益业务码）与 'plan' 宽匹配，
- * 避免收窄既有检测面（既有实现对响应体含 'plan' 即长冷却）。
+ *
+ * **不再包含裸 'plan' / '1005'**（2026-12-16 收窄）：旧实现只要响应体出现 `plan`
+ * 这个子串就判 hard_credit，于是「当前套餐不支持该模型」这类**模型级**答复
+ * （如 `plan does not support this model`）也会被当成账号余额耗尽——账号明明还有
+ * 几千积分，面板却写「余额不足」，并被 oauth-pool 的 HARD_COOL_REASON_RE 挡在
+ * 全冷却兜底之外约 12 小时。语义上只有「套餐/权益**已耗尽或已到期**」才配硬冷却，
+ * 故拆成 PLAN_EXHAUST_MARKERS + 结构化业务码 1005 两条窄判据（见 classify 末段）。
  */
 const HARD_MARKERS = [
   // 单数 + 复数双形态都收（对齐 workbuddy2api 0f49e290：上游可能以 `credits exhausted`
@@ -50,9 +55,27 @@ const HARD_MARKERS = [
   'quota exceeded', 'quota exhaust', 'payment required', 'credit not enough',
   'not enough credit',
   '积分不足', '额度不足', '余额不足', '积分用完', '额度用尽', '没有积分',
-  // 本仓既有检测（保持行为兼容）：
-  '1005', 'plan',
 ]
+
+/**
+ * 权益包「已耗尽 / 已到期」短语（替代旧的无条件 `'plan'` 子串匹配）。
+ *
+ * 判据是**耗尽语义**而不是 `plan` 这个词本身：`plan does not support this model`、
+ * `plan 不支持该模型` 属模型级答复（应走 model_blocked / client），不是余额问题。
+ */
+const PLAN_EXHAUST_MARKERS = [
+  'plan has ended', 'plan ended', 'plan expired', 'plan is expired',
+  'plan exhausted', 'plan limit reached', 'plan quota exceeded',
+  '套餐已过期', '套餐到期', '权益已过期',
+]
+
+/**
+ * CodeBuddy 业务码 1005（plan 权益不足）：**只认结构化 code 字段**。
+ * 裸子串 `'1005'` 会命中 requestId / 时间戳 / 任意数字片段，属误判来源。
+ */
+function hasPlanCode1005(bodyText: string): boolean {
+  return /"code"\s*:\s*"?1005"?/.test(bodyText)
+}
 
 /** session 失效关键词（对齐 workbuddy2api sessionDeadMarkers）。 */
 const SESSION_DEAD_MARKERS = ['Offline user session not found', '12153']
@@ -371,6 +394,13 @@ export function classifyWorkbuddyUpstreamError(status: number, bodyText: string)
   for (const m of HARD_MARKERS) {
     if (lower.includes(m.toLowerCase()) || bodyText.includes(m)) return 'hard_credit'
   }
+  // 权益包耗尽层（2026-12-16 收窄）：旧实现把裸 `plan` / `1005` 塞进 HARD_MARKERS，
+  // 于是任何含 plan 字样的答复（含「本套餐不支持该模型」这种模型级答复）都会被硬冷却
+  // 约 12h。这里改为只认**耗尽/到期语义**的短语与结构化业务码 1005。
+  for (const m of PLAN_EXHAUST_MARKERS) {
+    if (lower.includes(m) || bodyText.includes(m)) return 'hard_credit'
+  }
+  if (hasPlanCode1005(bodyText)) return 'hard_credit'
   if (status === 404) return 'not_found'
   if (status >= 500) return 'server'
   // WAF 403（无业务信封的拦截形态）：判在内容策略/参数错误/通用 4xx 之前——这些层只认带文案
@@ -399,6 +429,32 @@ export function classifyWorkbuddyUpstreamError(status: number, bodyText: string)
     return 'client'
   }
   return 'client'
+}
+
+/**
+ * 硬冷却（余额/权益耗尽）的**判定来源**，供调用方写进账号 `state.reason`。
+ *
+ * 为什么需要：`case 'hard_credit'` 原先对**所有**硬冷却都硬编码 reason=`'余额不足'`，
+ * 于是面板上三种完全不同的原因长得一模一样——402（该模型扣费桶没钱）、
+ * 429+14018（上游说积分耗尽）、以及旧版裸 `plan` 关键词误判（其实是模型级答复）。
+ * 2026-12-16 的现场就是「积分 2975、面板写余额不足、约 12h 后自己恢复」——
+ * 只看面板根本区分不出是账号真没钱还是判据误判。
+ *
+ * 返回的文案**必须保留「余额」或其它 HARD_COOL_REASON_RE 关键词**（见 oauth-pool.ts），
+ * 否则该号会重新落进全冷却兜底被顶班选中，反复撞同一耗尽错误。
+ */
+export function describeHardCreditSource(status: number, bodyText: string): string {
+  if (status === 402) return '余额不足(上游 402 计费桶)'
+  if (status === 429 && /"code"\s*:\s*"?14018"?/.test(bodyText)) return '余额不足(上游 429+14018)'
+  if (hasPlanCode1005(bodyText)) return '余额不足(业务码 1005)'
+  const lower = bodyText.toLowerCase()
+  for (const m of PLAN_EXHAUST_MARKERS) {
+    if (lower.includes(m) || bodyText.includes(m)) return `余额不足(文案 ${m})`
+  }
+  for (const m of HARD_MARKERS) {
+    if (lower.includes(m.toLowerCase()) || bodyText.includes(m)) return `余额不足(文案 ${m})`
+  }
+  return `余额不足(上游 ${status})`
 }
 
 // ===== 轮转退避（对齐 workbuddy2api 64eb4aa backoff.go） =====
