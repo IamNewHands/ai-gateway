@@ -64,6 +64,11 @@ export function classifyTraeError(status: number, body: string): TraeErrKind {
   // 的 4xx 终态出口。判在通用 client 兜底之前——两者的账号策略相同（都不罚号），
   // 差别在出口：client_params 必须立即终止本请求，而不是继续换号重试。
   if (status >= 400 && isTraeRequestSideError(status, body)) return 'client_params'
+  // 业务码 4011 / 3004：账号×通道限流（实测 SOLO 主要以 HTTP 200 + 流内 error 下发，
+  // 但 HTTP 错误体也可能携带同一业务码）→ 与 HTTP 429 同档软冷却，而不是累计错误。
+  // 这里**只认结构化业务码**：HTTP 错误体里的自由文本（如 "rate limit on this model"）
+  // 仍是客户端侧语义（见 request-side.test.ts 的收窄判据），不据文案改判账号限流。
+  if (status >= 400 && hasTraeRateLimitCode(body)) return 'soft_rate'
   if (status >= 400) return 'client'
   return 'none'
 }
@@ -88,6 +93,39 @@ export function isTraeQuotaError(code: number | string, msg: string): boolean {
     lower.includes('requests have exceeded the quota') ||
     lower.includes('quota exceeded') ||
     lower.includes('exceeded the quota')
+  )
+}
+
+/** 错误体里带限流业务码（4011 / 3004 / 429）——只认带 `"code"` 键的结构化形态。 */
+function hasTraeRateLimitCode(text: string): boolean {
+  return /"code"\s*:\s*"?\s*(?:4011|3004|429)\b/.test(String(text || '').toLowerCase())
+}
+
+/**
+ * 账号×通道**限流**判据（SOLO 流内 error 用）。
+ *
+ * 实测（2026-12-18，trae/deepseek-v4.1-flash，SOLO）：上游以 HTTP 200 + SSE
+ * `event: error {"code":4011,"message":"We're sorry, your requests have exceeded the rate limit..."}`
+ * 下发限流，耗时 0s（推理开始前）。它与积分余额无关：面板显示 2781 积分的账号照样 4011。
+ * 社区受控实验（dingminhua/dsh-connect-trae#133）证明这是「账号 × 通道」维度的限流，
+ * 静默 53 小时首发仍 4011；同账号官方 IDE 正常出字。
+ *
+ * 与 4008（额度耗尽，planMs 长冷却）分开：这里只走 softMs 短冷却。3004 是同类
+ * 容量限流码（对齐 Trae2api-cn `_is_account_quota_error` 的 `3004/4008/4011/429`）。
+ *
+ * 此前 4011 落到 `noteTraeError` 的通用累计：连续 3 次才冷却 10 分钟，而且流式路径
+ * 建连成功时还会先把 errCount 清零（见 proxy.ts 的 noteTraeSuccess 时机），导致
+ * 「每次都撞 4011、账号永远不冷却、下次还是挑它」。
+ */
+export function isTraeRateLimitError(code: number | string, msg: string): boolean {
+  const text = typeof code === 'number' ? String(code) : String(code ?? '').trim()
+  if (text === '4011' || text === '3004' || text === '429') return true
+  const lower = String(msg || '').toLowerCase()
+  if (hasTraeRateLimitCode(lower)) return true
+  return (
+    lower.includes('rate limit') ||
+    lower.includes('rate-limit') ||
+    lower.includes('too many requests')
   )
 }
 

@@ -761,6 +761,9 @@ export interface SoloDoneAudit {
  * @param onAudit 收尾审计回调（可选）：流读到 EOF 时触发一次，报告 done 次数与 done 之后
  *   仍到达的内容规模（见 `SoloDoneAudit`）。退化熔断路径不触发，那条由 `onRunaway` 记，
  *   两路口径不混。同样**不要据此罚号**。
+ * @param onFirstOutput 首个模型产出回调（可选）：第一次真正下发正文/推理/工具增量时触发一次。
+ *   调用方据此把「请求真的成功」与「只是建连成功」分开——建连后立刻收到流内 error（4011 等）
+ *   不算成功，不得用它清零错误计数（否则连续限流永远累计不到阈值）。
  */
 export function soloStreamToOpenAIStream(
   upstream: ReadableStream<Uint8Array>,
@@ -768,7 +771,8 @@ export function soloStreamToOpenAIStream(
   onErr?: (se: SOLOStreamError) => void,
   onTruncated?: (info: SoloStreamEndInfo) => void,
   onRunaway?: (info: TraeRunawayInfo) => void,
-  onAudit?: (info: SoloDoneAudit) => void
+  onAudit?: (info: SoloDoneAudit) => void,
+  onFirstOutput?: () => void
 ): ReadableStream<Uint8Array> {
   return new ReadableStream({
     async start(controller) {
@@ -797,6 +801,15 @@ export function soloStreamToOpenAIStream(
       // 必须在流式路径上增量归并，而不是逐帧原样透传 —— 上游会把多个并发调用压在同一个
       // index 上，透传后由客户端拼接 `arguments` 就会得到 `{"a":1}{"b":2}`。
       const toolMerger = new SoloToolCallMerger()
+      // 首个模型产出通知（只触发一次）：error 帧、token_usage、done 都不算产出。
+      let firstOutputNotified = false
+      const notifyFirstOutput = (): void => {
+        if (firstOutputNotified) return
+        firstOutputNotified = true
+        if (onFirstOutput) {
+          try { onFirstOutput() } catch { /* 回调异常不得影响流 */ }
+        }
+      }
 
       const writeChunk = (delta: Record<string, any>, finish: string, extra?: Record<string, unknown>): void => {
         // OpenAI 兼容客户端通常期望首块 delta 带 role（openai SDK / AI SDK 均按此解析）
@@ -906,7 +919,10 @@ export function soloStreamToOpenAIStream(
                   if (sawDone) postDoneToolCalls += 1
                 }
               }
-              if (Object.keys(delta).length > 0) writeChunk(delta, '')
+              if (Object.keys(delta).length > 0) {
+                writeChunk(delta, '')
+                notifyFirstOutput()
+              }
               // 提前熔断：已抑制后又空转 TRAE_RUNAWAY_GRACE_CHARS 仍无任何产出 → 立刻收尾并
               // 取消上游读取（上游不会自己停，继续读只会烧积分）。
               if (guard.suppressed && noProgress() && guard.graceChars >= TRAE_RUNAWAY_GRACE_CHARS) {
@@ -1104,12 +1120,14 @@ export function pickWorkFinalAnswer(parsed: unknown): string {
  * `reasoning_content` 通道，是同一个退化现场的另一条来源。
  *
  * @param onRunaway 推理退化熔断回调（可选）：仅供调用方记日志，**不得**据此冷却账号。
+ * @param onFirstOutput 首个模型产出回调（可选）：第一次下发正文/推理增量时触发一次（语义同 SOLO 侧）。
  */
 export function workStreamToOpenAIStream(
   upstream: ReadableStream<Uint8Array>,
   model: string,
   onErr?: (se: SOLOStreamError) => void,
-  onRunaway?: (info: TraeRunawayInfo) => void
+  onRunaway?: (info: TraeRunawayInfo) => void,
+  onFirstOutput?: () => void
 ): ReadableStream<Uint8Array> {
   return new ReadableStream({
     async start(controller) {
@@ -1124,6 +1142,14 @@ export function workStreamToOpenAIStream(
       // 推理退化防护（同 SOLO 侧）：Work 聚合不解析工具调用，故「产出」只以正文字符计。
       const guard = new TraeReasoningGuard()
       let runawayTerminated = false
+      let firstOutputNotified = false
+      const notifyFirstOutput = (): void => {
+        if (firstOutputNotified) return
+        firstOutputNotified = true
+        if (onFirstOutput) {
+          try { onFirstOutput() } catch { /* 回调异常不得影响流 */ }
+        }
+      }
 
       const handleDelta = (text: string): string => {
         if (!text) return ''
@@ -1139,6 +1165,7 @@ export function workStreamToOpenAIStream(
       }
 
       const writeChunk = (delta: Record<string, any>, finish: string, extra?: Record<string, unknown>): void => {
+        if (Object.keys(delta).length > 0) notifyFirstOutput()
         if (!sentRole && Object.keys(delta).length > 0) {
           delta['role'] = 'assistant'
           sentRole = true

@@ -14,7 +14,7 @@ import type { Env, Provider } from '../types'
 import { withSSEKeepAlive } from '../opencode'
 import { getPerfSettings } from '../perf'
 import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_RAW_MAX_HISTORY_CHARS, TRAE_RAW_MAX_MESSAGES, TRAE_RAW_MAX_TOOL_SCHEMA_CHARS, TRAE_REMOTE_AGENT_PROBE_MS, TRAE_REMOTE_FIRST_EVENT_TIMEOUT_MS, TRAE_STATIC_MODEL_IDS, TRAE_STREAM_IDLE_TIMEOUT_MS, TRAE_WORK_CONSTANTS, isWorkModel, normalizeTraeModelName, resolveSoloFunctionForModel } from './constants'
-import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeQuotaError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
+import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeQuotaError, isTraeRateLimitError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
 import { isRemoteOnlyModel, RemoteQueryTooLargeError, TRAE_REMOTE_QUERY_MAX_CHARS, type HistoryBudget } from './payload'
 import { aggregateSoloSse, aggregateWorkSse, soloStreamToOpenAIStream, workStreamToOpenAIStream } from './sse'
 import { aggregateWebSse, webStreamToOpenAIStream } from './web-sse'
@@ -446,6 +446,11 @@ async function applyStreamError(env: Env, providerId: string, uid: string, se: S
     await cooldownTraeAccount(env, providerId, uid, cd.planMs, 'plan 权益不足')
   } else if (isTraeQuotaError(se.code, se.msg)) {
     await cooldownTraeAccount(env, providerId, uid, cd.planMs, `额度耗尽（${se.code === 4008 ? '4008' : 'quota'}）`)
+  } else if (isTraeRateLimitError(se.code, se.msg)) {
+    // 账号×通道限流（4011 / 3004 等，实测 SOLO 以 HTTP 200 + 流内 error 下发）：
+    // 与 429 同档短冷却，而不是落进通用错误累计（此前 4011 永远等不到冷却，见 upstream.ts 注释）。
+    const label = se.code === 4011 || se.code === 3004 || se.code === 429 ? String(se.code) : 'rate limit'
+    await cooldownTraeAccount(env, providerId, uid, cd.softMs, `限流（${label}）`)
   } else {
     await noteTraeError(env, providerId, uid, cd.errThreshold, cd.errMs)
   }
@@ -552,7 +557,7 @@ export async function executeWorkRequest(
           continue
         }
         break
-      } else if (status === 429) {
+      } else if (status === 429 || kind === 'soft_rate') {
         await cooldownTraeWorkAccount(env, provider.id, account.uid, cd.softMs, 'work 429 rate limit')
       } else if (status === 401 || status === 403) {
         await disableTraeAccount(env, provider.id, account.uid, 'work session dead')
@@ -569,8 +574,6 @@ export async function executeWorkRequest(
     if (transportAttempts > 0) {
       await logTraeRescue(env, provider.id, 'work', account.uid, workModel, transportAttempts, timing, Date.now() - attemptStartedAt)
     }
-
-    await noteTraeWorkSuccess(env, provider.id, account.uid)
 
     // 异步探测更新该账号的真实双通道余额
     void (async () => {
@@ -599,6 +602,8 @@ export async function executeWorkRequest(
         lastWorkErr = se
         if (se.code === 1005 || se.code === 4008) {
           void cooldownTraeWorkAccount(env, provider.id, account.uid, cd.planMs, 'work_credits 余额不足')
+        } else if (isTraeRateLimitError(se.code, se.msg)) {
+          void cooldownTraeWorkAccount(env, provider.id, account.uid, cd.softMs, `work 限流（${se.code === 4011 || se.code === 3004 || se.code === 429 ? se.code : 'rate limit'}）`)
         } else {
           void noteTraeWorkError(env, provider.id, account.uid, cd.errThreshold, cd.errMs)
         }
@@ -610,6 +615,9 @@ export async function executeWorkRequest(
             + ` end=runaway kind=${info.kind} reasoning=${info.reasoningChars} content=${info.contentChars}`
           console.log(msg) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含密钥/敏感 token
           writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响流 */ })
+        }, () => {
+          // 只有真正产出才清零 workErrCount：建连成功但流内立刻 error 不算成功（见 SOLO 侧同款注释）。
+          void noteTraeWorkSuccess(env, provider.id, account.uid).catch(() => { /* 记账失败不影响流 */ })
         }),
         keepAliveMs,
         idleTimeoutMs,
@@ -640,6 +648,8 @@ export async function executeWorkRequest(
       lastErr = new Error(`work stream error code=${agg.err.code} msg=${agg.err.msg}`)
       if (agg.err.code === 1005 || agg.err.code === 4008) {
         await cooldownTraeWorkAccount(env, provider.id, account.uid, cd.planMs, 'work_credits 余额不足')
+      } else if (isTraeRateLimitError(agg.err.code, agg.err.msg)) {
+        await cooldownTraeWorkAccount(env, provider.id, account.uid, cd.softMs, `work 限流（${agg.err.code === 4011 || agg.err.code === 3004 || agg.err.code === 429 ? agg.err.code : 'rate limit'}）`)
       } else {
         await noteTraeWorkError(env, provider.id, account.uid, cd.errThreshold, cd.errMs)
       }
@@ -659,6 +669,7 @@ export async function executeWorkRequest(
       continue
     }
 
+    await noteTraeWorkSuccess(env, provider.id, account.uid)
     const out = agg.resp!
     out['model'] = workModel
     return new Response(JSON.stringify(out), {
@@ -1122,7 +1133,6 @@ async function proxyTraeRemoteRequest(
 
       // ===== 第二步：翻译已预读的流（activeEvents 已含首帧，不丢帧）=====
       if (stream) {
-        await noteTraeSuccess(env, provider.id, account.uid)
         const startedAt = Date.now()
         const sseBody = withSSEKeepAlive(
           webStreamToOpenAIStream(activeEvents, configName, {
@@ -1139,6 +1149,9 @@ async function proxyTraeRemoteRequest(
                 + ` effort=${appliedEffort || '(none)'} req=${rawRequestedEffort(requestBody) || '(none)'}`
               console.log(finMsg) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含密钥/敏感 token
               writeLog(env, 'info', finMsg).catch(() => { /* 日志失败不影响响应 */ })
+              // 只有正常收尾（上游发过 done、无 error 事件）才清零错误计数：
+              // 建连成功不代表成功，流内 error 不算成功。
+              void noteTraeSuccess(env, provider.id, account.uid).catch(() => { /* 记账失败不影响流 */ })
             },
             allowedTools: body['tools'],
             toolChoice: body['tool_choice'],
@@ -1529,7 +1542,6 @@ export async function proxyTraeChatRequest(
     }
 
     if (stream) {
-      await noteTraeSuccess(env, provider.id, account.uid)
       if (!resp.body) {
         await releaseTraeSession(env, provider.id, account.uid).catch(() => {})
         return openaiError(502, 'upstream_empty', 'upstream returned empty body')
@@ -1582,6 +1594,10 @@ export async function proxyTraeChatRequest(
             + ` content=${info.contentChars} reasoning=${info.reasoningChars} toolCalls=${info.sawToolCalls}`
           console.log(audit) // CodeQL 误报（CODING_NOTES.md §493）： 纯诊断日志，不含密钥/敏感 token
           writeLog(env, 'info', audit).catch(() => { /* 日志失败不影响流 */ })
+        }, () => {
+          // 首个模型产出才算成功：建连后上游以 HTTP 200 + 流内 error（4011 限流等）拒绝时
+          // 这里不会触发，errCount 得以真正累计（此前在建连成功处清零，连续错误永远到不了阈值）。
+          void noteTraeSuccess(env, provider.id, account.uid).catch(() => { /* 记账失败不影响流 */ })
         }),
         keepAliveMs,
         idleTimeoutMs,

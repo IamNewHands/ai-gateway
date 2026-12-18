@@ -461,6 +461,9 @@ describe('Trae Work: 容灾降级与请求路由端到端 (proxyTraeChatRequest)
     const originalFetch = globalThis.fetch
     let soloCallCount = 0
     let workCallCount = 0
+    // 独立 provider id：poolCache 是模块级、按 providerId 共享（1s TTL），与上一个用例同 id
+    // 会让上一个用例尚未结束的异步积分探针把本用例的池状态写成「Work 冷却」。
+    const provider = { ...testProvider, id: 'trae-test-prov-4008' }
 
     globalThis.fetch = async (input: any, init?: any) => {
       const url = String(input)
@@ -494,7 +497,7 @@ describe('Trae Work: 容灾降级与请求路由端到端 (proxyTraeChatRequest)
       }
 
       // 给账号初始化 Work 积分
-      await setTraeWorkCredits(mockEnv, testProvider.id, 'user_dual_credits', 50)
+      await setTraeWorkCredits(mockEnv, provider.id, 'user_dual_credits', 50)
 
       // 请求标准 SOLO 模型
       const reqBody = {
@@ -503,7 +506,7 @@ describe('Trae Work: 容灾降级与请求路由端到端 (proxyTraeChatRequest)
         stream: false,
       }
 
-      const resp = await proxyTraeChatRequest(mockEnv, testProvider, reqBody)
+      const resp = await proxyTraeChatRequest(mockEnv, provider, reqBody)
       // 验证 SOLO 通道被调用并失败
       expect(soloCallCount).toBeGreaterThan(0)
       // 核心断言：自动降级到了 Work 通道！
