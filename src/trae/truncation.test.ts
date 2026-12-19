@@ -642,7 +642,8 @@ describe('Trae token 预刷新：连接层失败不罚号、撞满 1 次即跳�
     }
   }
 
-  const EXCHANGE = '/cloudide/api/v3/trae/oauth/ExchangeToken'
+  // 既匹配旧 /cloudide ExchangeToken，也匹配设备绑定 /trae/api/v3/oauth/ExchangeToken
+  const EXCHANGE = '/oauth/ExchangeToken'
 
   it('SOLO 循环：刷新阶段 transport → 只撞 1 次、不冷却账号、503 upstream_unreachable', async () => {
     const originalFetch = globalThis.fetch

@@ -28,6 +28,10 @@ export interface TraeAccount {
   domain?: string
   machineId?: string
   deviceId?: string
+  /** 设备绑定续期用的 ECDSA P-256 公钥（SPKI PEM）；随 ExchangeToken 的 DeviceInfo 下发 */
+  devicePublicKey?: string
+  /** 设备绑定续期用的 ECDSA P-256 私钥（PKCS8 PEM）；用于签 DeviceProof，绝不下发 */
+  devicePrivateKey?: string
   uid: string
   enterpriseId?: string
   nickname?: string
@@ -213,6 +217,9 @@ export interface TraeLoginState {
   deviceId: string
   loginTraceId: string
   createdAt: number
+  /** 登录开始时生成的设备密钥对，回调阶段用于设备绑定续期 */
+  devicePublicKey?: string
+  devicePrivateKey?: string
 }
 
 /** 签到结果（面板展示，存 KV trae:checkin:<providerId>） */

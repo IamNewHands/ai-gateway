@@ -2,7 +2,8 @@
  * upstream.ts — SOLO 上游 HTTP 客户端（移植自 traework2api/internal/upstream/client.go + headers.go）。
  * llm_utils_chat / get_detail_param / ExchangeToken / checkin_credits / ide_user_ent_usage + 错误分类。
  */
-import { TRAE_CHAT_CONNECT_TIMEOUT_MS, TRAE_CHAT_FUNCTIONS, TRAE_CONSTANTS, TRAE_UA, TRAE_WORK_CONSTANTS, TRAE_WORK_UA, resolveSoloFunction, soloFunctionNeedsHeader } from './constants'
+import { TRAE_CHAT_CONNECT_TIMEOUT_MS, TRAE_CHAT_FUNCTIONS, TRAE_CONSTANTS, TRAE_DEVICE_EXCHANGE, TRAE_UA, TRAE_WORK_CONSTANTS, TRAE_WORK_UA, resolveSoloFunction, soloFunctionNeedsHeader } from './constants'
+import { ensureTraeDeviceIdentity, generateTraeDeviceKey, hasTraeDeviceKey, signTraeDeviceProof } from './device'
 import { prepareBody } from './payload'
 import type { TraeAccount, TraeCreditsSnapshot, TraeEntPackInfo, TraeEntUsageDetails, TraeErrKind, TraeModelInfo } from './types'
 
@@ -314,6 +315,8 @@ export function parseAuth(jsonText: string): TraeAccount {
     a.apiHost = pickStr(auth, ['apiHost', 'api_host'])
     a.machineId = pickStr(auth, ['machineId', 'machine_id'])
     a.deviceId = pickStr(auth, ['deviceId', 'device_id'])
+    a.devicePublicKey = pickStr(auth, ['devicePublicKey', 'device_public_key'])
+    a.devicePrivateKey = pickStr(auth, ['devicePrivateKey', 'device_private_key'])
     a.uid = pickStr(account, ['uid', 'user_id', 'userId'])
     a.enterpriseId = pickStr(account, ['enterpriseId', 'enterprise_id'])
     a.nickname = pickStr(account, ['nickname'])
@@ -326,6 +329,8 @@ export function parseAuth(jsonText: string): TraeAccount {
     a.apiHost = pickStr(obj, ['apiHost', 'api_host'])
     a.machineId = pickStr(obj, ['machineId', 'machine_id'])
     a.deviceId = pickStr(obj, ['deviceId', 'device_id'])
+    a.devicePublicKey = pickStr(obj, ['devicePublicKey', 'device_public_key'])
+    a.devicePrivateKey = pickStr(obj, ['devicePrivateKey', 'device_private_key'])
     a.uid = pickStr(obj, ['uid', 'user_id', 'userId'])
     a.enterpriseId = pickStr(obj, ['enterpriseId', 'enterprise_id'])
     a.nickname = pickStr(obj, ['nickname'])
@@ -341,6 +346,8 @@ export function parseAuth(jsonText: string): TraeAccount {
   if (a.domain) account.domain = a.domain
   if (a.machineId) account.machineId = a.machineId
   if (a.deviceId) account.deviceId = a.deviceId
+  if (a.devicePublicKey) account.devicePublicKey = a.devicePublicKey
+  if (a.devicePrivateKey) account.devicePrivateKey = a.devicePrivateKey
   if (a.enterpriseId) account.enterpriseId = a.enterpriseId
   if (a.nickname) account.nickname = a.nickname
 
@@ -371,6 +378,8 @@ export function serializeAccount(a: TraeAccount): string {
   if (a.domain) obj.domain = a.domain
   if (a.machineId) obj.machineId = a.machineId
   if (a.deviceId) obj.deviceId = a.deviceId
+  if (a.devicePublicKey) obj.devicePublicKey = a.devicePublicKey
+  if (a.devicePrivateKey) obj.devicePrivateKey = a.devicePrivateKey
   return JSON.stringify(obj)
 }
 
@@ -455,14 +464,139 @@ export interface TokenExchangeResult {
   accessToken: string
   refreshToken: string
   expiresAt: number
+  /** 设备绑定续期时生成/沿用的设备公钥 PEM（调用方需写回账号） */
+  devicePublicKey?: string
+  /** 设备绑定续期时生成/沿用的设备私钥 PEM（调用方需写回账号） */
+  devicePrivateKey?: string
+  /** 设备绑定续期时规范化后的 device_id（调用方需写回账号，供后续请求头使用） */
+  deviceId?: string
+  /** 设备绑定续期时规范化后的 machine_id（调用方需写回账号，供后续请求头使用） */
+  machineId?: string
+}
+
+function parseTokenExchangeResult(data: any, fallbackRefresh: string): TokenExchangeResult | null {
+  const result = data?.Result ?? data?.result
+  if (!result || !result.Token) return null
+  let expiresAt = 0
+  if (Number(result.TokenExpireAt) > 0) {
+    expiresAt = normalizeExpiresAt(Number(result.TokenExpireAt))
+  } else if (Number(result.TokenExpireDuration) > 0) {
+    expiresAt = Math.floor(Date.now() / 1000) + Number(result.TokenExpireDuration)
+  }
+  return {
+    accessToken: result.Token,
+    refreshToken: result.RefreshToken || result.refreshToken || fallbackRefresh,
+    expiresAt,
+  }
+}
+
+/** host / domain 是否为 Trae CN 站点（只有 CN 走设备绑定 ExchangeToken）。 */
+function isTraeCnEndpoint(account: TraeAccount): boolean {
+  if (account.domain === 'trae.cn' || account.domain === 'trae.com.cn') return true
+  const host = account.apiHost || TRAE_CONSTANTS.OAuthHost
+  try {
+    const h = new URL(host).hostname.toLowerCase()
+    return h === 'trae.cn' || h.endsWith('.trae.cn') || h === 'trae.com.cn' || h.endsWith('.trae.com.cn')
+  } catch {
+    return false
+  }
 }
 
 /**
- * 通过 ExchangeToken 刷新 access token（refreshToken 轮换）。
+ * 设备绑定续期：POST /trae/api/v3/oauth/ExchangeToken，携带 DeviceInfo + DeviceProof。
+ * 续出的 JWT 绑定到账号设备；每轮尝试 SOLO_PC / IDE_PC 两种客户端身份（对齐官方客户端）。
+ * 没有设备密钥时先现场生成一对（返回值由调用方持久化）。
+ */
+async function deviceBoundExchange(account: TraeAccount): Promise<TokenExchangeResult> {
+  const identity = await ensureTraeDeviceIdentity(account.deviceId, account.machineId, account.uid)
+  const deviceId = identity.deviceId
+  const machineId = identity.machineId
+  let devicePublicKey = account.devicePublicKey || ''
+  let devicePrivateKey = account.devicePrivateKey || ''
+  if (!hasTraeDeviceKey({ devicePublicKey, devicePrivateKey })) {
+    const key = await generateTraeDeviceKey()
+    devicePublicKey = key.devicePublicKey
+    devicePrivateKey = key.devicePrivateKey
+  }
+  const host = TRAE_DEVICE_EXCHANGE.Host.replace(/\/+$/, '')
+  let lastErr: Error | null = null
+  for (const id of TRAE_DEVICE_EXCHANGE.Identities) {
+    let response: Response
+    try {
+      const proof = await signTraeDeviceProof(
+        TRAE_DEVICE_EXCHANGE.Path,
+        id.ClientID,
+        account.refreshToken,
+        devicePrivateKey
+      )
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(account.accessToken ? { Authorization: `Cloud-IDE-JWT ${account.accessToken}` } : {}),
+      }
+      response = await fetch(host + TRAE_DEVICE_EXCHANGE.Path, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ClientID: id.ClientID,
+          ClientSecret: '',
+          RefreshToken: account.refreshToken,
+          DeviceInfo: {
+            DeviceID: deviceId,
+            MachineID: machineId,
+            PlatformCode: id.PlatformCode,
+            DeviceType: 'PC',
+            DeviceName: '',
+            DeviceModel: '',
+            ClientVersion: id.ClientVersion,
+            DevicePublicKey: devicePublicKey,
+            DeviceBrand: TRAE_DEVICE_EXCHANGE.DeviceBrand,
+            DeviceCPU: TRAE_DEVICE_EXCHANGE.DeviceCPU,
+            OSInfo: TRAE_DEVICE_EXCHANGE.OSInfo,
+            OSVersion: TRAE_DEVICE_EXCHANGE.OSVersion,
+          },
+          DeviceProof: proof,
+          IDEVersion: id.ClientVersion,
+        }),
+        signal: AbortSignal.timeout(20_000),
+      })
+    } catch (e) {
+      const err = new Error(`device exchange transport error: ${(e as Error).message || String(e)}`) as Error & { kind?: TraeErrKind }
+      ;(err as any).kind = 'transport'
+      // 网络层失败换客户端身份/端点都没有信息增益：直接抛出，由调用方按 transport 处理
+      throw err
+    }
+    const raw = await response.text().catch(() => '')
+    let data: any = null
+    try { data = raw ? JSON.parse(raw) : null } catch { data = null }
+    const parsed = parseTokenExchangeResult(data, account.refreshToken)
+    if (response.status < 400 && parsed) {
+      return { ...parsed, devicePublicKey, devicePrivateKey, deviceId, machineId }
+    }
+    const kind = classifyTraeError(response.status, raw)
+    const err = new Error(`device exchange failed (http ${response.status}): ${raw.substring(0, 200)}`) as Error & { kind?: TraeErrKind; status?: number }
+    ;(err as any).kind = kind
+    ;(err as any).status = response.status
+    lastErr = err
+  }
+  throw lastErr || new Error('device exchange failed')
+}
+
+/**
+ * 刷新 access token：Trae CN 优先走设备绑定续期（ExchangeToken + DeviceProof），
+ * 失败则回退旧 /cloudide ExchangeToken（不绑定设备，保持向后兼容）。
  * 失败时抛错且不返回部分结果（旧 refreshToken 可重试）。
  */
 export async function exchangeToken(account: TraeAccount): Promise<TokenExchangeResult> {
   if (!account.refreshToken || !account.refreshToken.trim()) throw new Error('no refreshToken')
+  if (isTraeCnEndpoint(account)) {
+    try {
+      return await deviceBoundExchange(account)
+    } catch (e) {
+      // transport 失败不换端点重试（网络断了换端点只会再等一次超时）
+      if ((e as any).kind === 'transport') throw e
+      /* 回退旧端点：设备绑定接口拒绝/不可用时保持原有能力 */
+    }
+  }
   const host = account.apiHost || TRAE_CONSTANTS.OAuthHost
   const data = await doJson(
     host + TRAE_CONSTANTS.EpExchange,
@@ -474,19 +608,9 @@ export async function exchangeToken(account: TraeAccount): Promise<TokenExchange
       UserID: '',
     }
   )
-  const result = data?.Result
-  if (!result || !result.Token) throw new Error('refresh_failed: no token in response — re-login required')
-  let expiresAt = 0
-  if (Number(result.TokenExpireAt) > 0) {
-    expiresAt = normalizeExpiresAt(Number(result.TokenExpireAt))
-  } else if (Number(result.TokenExpireDuration) > 0) {
-    expiresAt = Math.floor(Date.now() / 1000) + Number(result.TokenExpireDuration)
-  }
-  return {
-    accessToken: result.Token,
-    refreshToken: result.RefreshToken || account.refreshToken,
-    expiresAt,
-  }
+  const result = parseTokenExchangeResult(data, account.refreshToken)
+  if (!result) throw new Error('refresh_failed: no token in response — re-login required')
+  return result
 }
 
 /** 判断 token 是否将在 withinSec 内过期（或已过期/无 expiry）。 */

@@ -47,6 +47,7 @@ import type { TraeAccount, TraeCheckinResult, TraeLoginState, TraeModelInfo, Tra
 import { writeLog } from '../admin'
 import { urlHostIsOrSubdomain } from '../url-host'
 import { MAX_ADMIN_REQUEST_BYTES, readOptionalJSONLimited } from '../request-body'
+import { generateTraeDeviceKey } from './device'
 
 // ===== 工具 =====
 
@@ -93,10 +94,19 @@ export async function handleTraeLoginConnect(c: Context<AppEnv>) {
   if (!provider) return c.json<ApiResponse>({ success: false, message: '提供商不存在' }, 404)
   if (!isTraeProvider(provider)) return c.json<ApiResponse>({ success: false, message: '不是 TRAE 提供商' }, 400)
 
-  const machineId = randomHex(16)
+  // 官方客户端形状：64 位 hex machine_id + 15 位数字 device_id + ECDSA P-256 设备密钥对
+  const machineId = randomHex(32)
   const deviceId = randomDeviceId()
   const loginTraceId = randomHex(8)
-  const state: TraeLoginState = { machineId, deviceId, loginTraceId, createdAt: Date.now() }
+  const deviceKey = await generateTraeDeviceKey()
+  const state: TraeLoginState = {
+    machineId,
+    deviceId,
+    loginTraceId,
+    createdAt: Date.now(),
+    devicePublicKey: deviceKey.devicePublicKey,
+    devicePrivateKey: deviceKey.devicePrivateKey,
+  }
   try {
     await c.env.KV.put(loginKey(id), JSON.stringify(state), { expirationTtl: LOGIN_TTL_SEC })
   } catch (e) {
@@ -163,8 +173,15 @@ export async function handleTraeLoginCallback(c: Context<AppEnv>) {
     const raw = await c.env.KV.get(loginKey(id))
     if (raw) state = JSON.parse(raw) as TraeLoginState
   } catch { /* ignore */ }
-  const machineId = state?.machineId || randomHex(16)
+  const machineId = state?.machineId || randomHex(32)
   const deviceId = state?.deviceId || randomDeviceId()
+  let devicePublicKey = state?.devicePublicKey || ''
+  let devicePrivateKey = state?.devicePrivateKey || ''
+  if (!devicePublicKey || !devicePrivateKey) {
+    const key = await generateTraeDeviceKey()
+    devicePublicKey = key.devicePublicKey
+    devicePrivateKey = key.devicePrivateKey
+  }
 
   let uid = String(userInfo['UserID'] || '')
   let nickname = String(userInfo['ScreenName'] || '')
@@ -182,7 +199,13 @@ export async function handleTraeLoginCallback(c: Context<AppEnv>) {
         apiHost: TRAE_CONSTANTS.OAuthHost,
         machineId,
         deviceId,
+        devicePublicKey,
+        devicePrivateKey,
       } as TraeAccount)
+      if (tokenResult.devicePublicKey) devicePublicKey = tokenResult.devicePublicKey
+      if (tokenResult.devicePrivateKey) devicePrivateKey = tokenResult.devicePrivateKey
+      const finalDeviceId = tokenResult.deviceId || deviceId
+      const finalMachineId = tokenResult.machineId || machineId
       account = {
         accessToken: tokenResult.accessToken,
         refreshToken: tokenResult.refreshToken,
@@ -190,8 +213,10 @@ export async function handleTraeLoginCallback(c: Context<AppEnv>) {
         uid: '',
         apiHost: TRAE_CONSTANTS.OAuthHost,
         domain: 'trae.cn',
-        machineId,
-        deviceId,
+        machineId: finalMachineId,
+        deviceId: finalDeviceId,
+        devicePublicKey,
+        devicePrivateKey,
       }
     } else {
       // b. 兜底：无 refreshToken 时直接用 userJwt 的 Token
@@ -208,6 +233,8 @@ export async function handleTraeLoginCallback(c: Context<AppEnv>) {
         domain: 'trae.cn',
         machineId,
         deviceId,
+        devicePublicKey,
+        devicePrivateKey,
       }
     }
 
@@ -423,6 +450,10 @@ export async function refreshTraeTokens(env: Env): Promise<{ ok: number; fail: n
         a.accessToken = res.accessToken
         a.refreshToken = res.refreshToken
         a.expiresAt = res.expiresAt
+        if (res.devicePublicKey) a.devicePublicKey = res.devicePublicKey
+        if (res.devicePrivateKey) a.devicePrivateKey = res.devicePrivateKey
+        if (res.deviceId) a.deviceId = res.deviceId
+        if (res.machineId) a.machineId = res.machineId
         await saveTraeAccount(env, p.id, a)
         ok++
       } catch (e) {

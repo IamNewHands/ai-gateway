@@ -30,6 +30,7 @@ import { boundRemoteQuery, flattenTraeQuery, TRAE_REMOTE_QUERY_MAX_CHARS, type T
 import { applyReasoningEffort, type TraeEffortLevel } from './reasoning-effort'
 import { uploadImageParts } from './resource-upload'
 import type { TraeAccount, TraeErrKind, TraeReasoningEffortConfig, TraeRemoteEvent, TraeRemoteModelConfig } from './types'
+import { normalizeTraeDeviceId } from './device'
 
 /**
  * Remote 的**实际**每账号并发上限。
@@ -220,10 +221,9 @@ export function busySessionVariant(variant: string, generation: number): string 
 async function resolveDeviceId(account: TraeAccount, accountId: string): Promise<string> {
   const bound = String(account.deviceId ?? '').trim()
   if (bound) return bound
-  const digest = await sha256Hex(`trae${accountId}`)
-  // 源侧同款：取前 32 hex 位当大整数，模 10^16，左补零到 16 位。
-  const asInt = BigInt('0x' + digest.slice(0, 32)) % 10n ** 16n
-  return asInt.toString().padStart(16, '0')
+  // Trae CN 设备号合法域：15 位十进制数字（≤ 2^52-2），与官方客户端/设备绑定续期同形。
+  // 旧实现模 10^16 补零到 16 位，可能超过 2^52-2 并在 12-10 后触发 4011。
+  return normalizeTraeDeviceId(undefined, accountId)
 }
 
 // ===== common_params =====

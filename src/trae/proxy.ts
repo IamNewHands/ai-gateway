@@ -511,6 +511,10 @@ export async function executeWorkRequest(
         account.accessToken = res.accessToken
         account.refreshToken = res.refreshToken
         account.expiresAt = res.expiresAt
+        if (res.devicePublicKey) account.devicePublicKey = res.devicePublicKey
+        if (res.devicePrivateKey) account.devicePrivateKey = res.devicePrivateKey
+        if (res.deviceId) account.deviceId = res.deviceId
+        if (res.machineId) account.machineId = res.machineId
         await saveTraeAccount(env, provider.id, account).catch(() => {})
       }
     } catch (e) {
@@ -813,6 +817,10 @@ async function proxyTraeRemoteRequest(
         account.accessToken = res.accessToken
         account.refreshToken = res.refreshToken
         account.expiresAt = res.expiresAt
+        if (res.devicePublicKey) account.devicePublicKey = res.devicePublicKey
+        if (res.devicePrivateKey) account.devicePrivateKey = res.devicePrivateKey
+        if (res.deviceId) account.deviceId = res.deviceId
+        if (res.machineId) account.machineId = res.machineId
         await saveTraeAccount(env, provider.id, account).catch(() => {})
       }
     } catch (e) {
@@ -1454,6 +1462,10 @@ export async function proxyTraeChatRequest(
         account.accessToken = res.accessToken
         account.refreshToken = res.refreshToken
         account.expiresAt = res.expiresAt
+        if (res.devicePublicKey) account.devicePublicKey = res.devicePublicKey
+        if (res.devicePrivateKey) account.devicePrivateKey = res.devicePrivateKey
+        if (res.deviceId) account.deviceId = res.deviceId
+        if (res.machineId) account.machineId = res.machineId
         await saveTraeAccount(env, provider.id, account).catch(() => {})
       }
     } catch (e) {

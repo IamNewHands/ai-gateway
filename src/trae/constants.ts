@@ -29,6 +29,24 @@ export const TRAE_CONSTANTS = {
 export const TRAE_UA = `Trae/${TRAE_CONSTANTS.IdeVersion}`
 
 /**
+ * 设备绑定续期（DeviceProof）配置：官方客户端在 /trae/api/v3/oauth/ExchangeToken 上
+ * 携带 DeviceInfo + ECDSA P-256 签名的 DeviceProof，续出的 JWT 绑定到该设备。
+ * 先按 SOLO 身份尝试，再按 IDE 身份尝试（实测 SOLO 身份被服务端接受）。
+ */
+export const TRAE_DEVICE_EXCHANGE = {
+  Path: '/trae/api/v3/oauth/ExchangeToken',
+  Host: 'https://api.trae.cn',
+  DeviceBrand: 'ASUS TUF Gaming A15 FA507RM_FA507RM',
+  DeviceCPU: 'AMD',
+  OSInfo: 'Windows',
+  OSVersion: '10.0.22631',
+  Identities: [
+    { ClientID: 'en1oxy7wnw8j9n', PlatformCode: 'SOLO_PC', ClientVersion: '0.1.64' },
+    { ClientID: 'ono9krqynydwx5', PlatformCode: 'IDE_PC', ClientVersion: '3.3.99' },
+  ],
+} as const
+
+/**
  * TRAE Work 专属通道常量（移植自 trae2api work_client.go）。
  */
 export const TRAE_WORK_CONSTANTS = {
