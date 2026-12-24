@@ -181,6 +181,37 @@ function requestedTraeSessionId(body: Record<string, unknown>): string | undefin
  * 且账号凭证存于 provider.apiKeys（每个 key 是一个账号 JSON），Bearer 直发必然失败。
  * 这里走真实账号池发最小请求验证：挑健康账号 → llm_utils_chat / Work 通道 → 读到首个字节即视为连接成功。
  */
+/**
+ * 面板「测试模型」的官方通道兜底：SOLO llm_utils_chat 返回通道级 access_rejected 时，
+ * 改用 create_agent_task 发一次最小请求并确认有产出。403 与账号无关，换官方通道即可出字。
+ */
+async function testTraeModelViaAgentV3(account: TraeAccount, configName: string): Promise<{ success: boolean; message: string; statusCode?: number }> {
+  try {
+    const resp = await chatAgentV3Stream(account, {
+      model: configName,
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: false,
+    }, configName)
+    if (!resp.body) return { success: false, message: '官方通道返回空响应体' }
+    const text = await resp.text()
+    const agg = aggregateAgentV3Sse(text, configName)
+    if (agg.err) {
+      return { success: false, statusCode: 200, message: `官方通道返回错误: ${agg.err.msg.substring(0, 200)}` }
+    }
+    const msg = (agg.resp as any)?.choices?.[0]?.message
+    const hasOutput = !!(msg?.content || msg?.reasoning_content || (msg?.tool_calls && msg.tool_calls.length > 0))
+    if (!hasOutput) return { success: false, message: '官方通道无输出' }
+    return { success: true, message: '连接成功（官方 create_agent_task 通道）', statusCode: resp.status }
+  } catch (e) {
+    const err = e as Error & { kind?: string; status?: number }
+    return {
+      success: false,
+      message: `官方通道连接失败: ${(err.message || '未知错误').substring(0, 200)}`,
+      statusCode: err.status,
+    }
+  }
+}
+
 export async function testTraeModel(
   env: Env,
   provider: Provider,
@@ -259,6 +290,7 @@ export async function testTraeModel(
     return { success: true, message: '连接成功', statusCode: resp.status }
   } catch (e) {
     const err = e as Error & { kind?: string; status?: number }
+    if (err.kind === 'access_rejected') return testTraeModelViaAgentV3(account, configName)
     return {
       success: false,
       message: `连接失败: ${(err.message || '未知错误').substring(0, 200)}`,
@@ -308,6 +340,7 @@ export async function testTraeCredential(
     return { success: true, message: '连接成功', statusCode: resp.status }
   } catch (e) {
     const err = e as Error & { kind?: string; status?: number }
+    if (err.kind === 'access_rejected') return testTraeModelViaAgentV3(account, TRAE_DEFAULT_MODEL)
     return {
       success: false,
       message: `连接失败: ${(err.message || '未知错误').substring(0, 200)}`,

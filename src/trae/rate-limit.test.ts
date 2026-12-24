@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { classifyTraeError, isTraeRateLimitError } from './upstream'
 import { readTraePool } from './pool'
-import { proxyTraeChatRequest } from './proxy'
+import { proxyTraeChatRequest, testTraeModel, testTraeCredential } from './proxy'
 
 /**
  * 回归用例：TRAE SOLO 4011 限流（2026-12-18）。
@@ -303,6 +303,74 @@ describe('access_rejected：通道级访问拒绝不是限流（2026-12-24）', 
       expect(pool[UID]?.until ?? 0).toBe(0)
     } finally {
       globalThis.fetch = original
+    }
+  })
+})
+
+
+describe('面板测试模型：access_rejected 同样走 create_agent_task 兜底', () => {
+  const BODY = '{"code":4011,"message":"access_rejected [U002]"}'
+
+  function mockFetch(ok: boolean): { restore: () => void; calls: () => number } {
+    const original = globalThis.fetch
+    let v3Calls = 0
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input)
+      if (url.includes('/api/agent/v3/llm_utils_chat')) {
+        return new Response(BODY, { status: 403, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/agent/v3/create_agent_task')) {
+        v3Calls++
+        if (!ok) return new Response(BODY, { status: 403, headers: { 'Content-Type': 'application/json' } })
+        const sse = 'event: thought\ndata: {"thought":"收到"}\n\nevent: done\ndata: {"finish_reason":"stop"}\n\n'
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      return new Response('nope', { status: 404 })
+    }) as unknown as typeof fetch
+    return { restore: () => { globalThis.fetch = original }, calls: () => v3Calls }
+  }
+
+  it('SOLO 403 → 官方通道出字 → success=true，不罚号', async () => {
+    const env = makeEnv()
+    const provider = makeProvider('trae-tm-ar')
+    const m = mockFetch(true)
+    try {
+      const res = await testTraeModel(env, provider, 'glm-5.2')
+      expect(m.calls()).toBe(1)
+      expect(res.success).toBe(true)
+      expect(res.message).toContain('create_agent_task')
+      const pool = await readTraePool(env, provider.id)
+      expect(pool[UID]?.until ?? 0).toBe(0)
+    } finally {
+      m.restore()
+    }
+  })
+
+  it('SOLO 与官方通道都 403 → success=false，不罚号', async () => {
+    const env = makeEnv()
+    const provider = makeProvider('trae-tm-ar2')
+    const m = mockFetch(false)
+    try {
+      const res = await testTraeModel(env, provider, 'glm-5.2')
+      expect(m.calls()).toBe(1)
+      expect(res.success).toBe(false)
+      expect(res.message).toContain('官方通道连接失败')
+      const pool = await readTraePool(env, provider.id)
+      expect(pool[UID]?.until ?? 0).toBe(0)
+    } finally {
+      m.restore()
+    }
+  })
+
+  it('测试账号凭证：SOLO 403 → 官方通道成功', async () => {
+    const m = mockFetch(true)
+    try {
+      const res = await testTraeCredential(JSON.stringify({ uid: UID, token: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 3600_000 }))
+      expect(m.calls()).toBe(1)
+      expect(res.success).toBe(true)
+      expect(res.message).toContain('create_agent_task')
+    } finally {
+      m.restore()
     }
   })
 })
