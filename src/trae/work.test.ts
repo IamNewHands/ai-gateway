@@ -695,6 +695,17 @@ describe('Trae Work: 双通道实时探针 (probeTraeCredits)', () => {
     }
   })
 
+  it('Work 端点与权益包接口都失败时返回 null（余额未知，不伪造 0）', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async () => { throw new Error('network down') }
+    try {
+      const snap = await probeTraeCredits(testAccount)
+      expect(snap).toBeNull()
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
   it('fetchUserEntUsageDetails 能够精准提取各包明细与类型', async () => {
     const originalFetch = globalThis.fetch
 

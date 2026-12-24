@@ -12,6 +12,7 @@ export type TraeErrKind =
   | 'server'      // 5xx
   | 'client'      // 其他 4xx
   | 'client_params' // 请求侧参数错（4027 invalid_parameter_error 等）：不罚号、不轮转，4xx 终态透传
+  | 'access_rejected' // 上游通道级访问拒绝（HTTP 403 + {"code":4011,"message":"access_rejected [U002]"}）：与账号无关，不罚号
   | 'transport'   // 网络/连接中断（建连超时、客户端掐断等），与账号健康无关，不惩罚账号
 
 /** 归一化后的账号凭证（持久化为 JSON 存在 provider.apiKeys 中，每个 key 一行一个账号） */

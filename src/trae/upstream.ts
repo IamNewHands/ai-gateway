@@ -49,6 +49,11 @@ export function isTraeRequestSideError(code: number, msg: string): boolean {
 /** 按 HTTP 状态码 + body 判定错误类别。 */
 export function classifyTraeError(status: number, body: string): TraeErrKind {
   const lower = body.toLowerCase()
+  // 通道级访问拒绝（HTTP 403 + {"code":4011,"message":"access_rejected [U002]"}）：上游对第三方
+  // 客户端收紧了 SOLO llm_utils_chat（2026-12-23 起），同账号官方客户端走 create_agent_task 仍正常。
+  // 不是账号限流/额度问题，必须判在 hasTraeRateLimitCode 之前（否则业务码 4011 被归成 soft_rate，
+  // 面板写成「429 rate limit」并把全部健康账号各罚一次软冷却）。
+  if (isTraeAccessRejected(body)) return 'access_rejected'
   // 1005 plan 权益不足 或 4008 配额耗尽
   if (status === 4008 || status === 1005 || body.includes('"code":1005') || (body.includes('1005') && lower.includes('plan'))) return 'plan_limit'
   if (body.includes('"code":4008') || body.includes('4008') || lower.includes('exceeded the quota')) return 'plan_limit'
@@ -97,6 +102,15 @@ export function isTraeQuotaError(code: number | string, msg: string): boolean {
   )
 }
 
+/**
+ * 通道级访问拒绝判据：上游 message 含 `access_rejected`（实测 `access_rejected [U002]`，
+ * HTTP 403 + 业务码 4011）。与账号限流（`exceeded the rate limit`）同码不同因：
+ * 同账号官方客户端正常，属通道/客户端收紧，不罚号。
+ */
+export function isTraeAccessRejected(text: string): boolean {
+  return /access_rejected/i.test(String(text || ''))
+}
+
 /** 错误体里带限流业务码（4011 / 3004 / 429）——只认带 `"code"` 键的结构化形态。 */
 function hasTraeRateLimitCode(text: string): boolean {
   return /"code"\s*:\s*"?\s*(?:4011|3004|429)\b/.test(String(text || '').toLowerCase())
@@ -119,6 +133,8 @@ function hasTraeRateLimitCode(text: string): boolean {
  * 「每次都撞 4011、账号永远不冷却、下次还是挑它」。
  */
 export function isTraeRateLimitError(code: number | string, msg: string): boolean {
+  // 同码 4011 也可能是通道级访问拒绝（access_rejected [U002]）：不是限流，不罚号。
+  if (isTraeAccessRejected(msg)) return false
   const text = typeof code === 'number' ? String(code) : String(code ?? '').trim()
   if (text === '4011' || text === '3004' || text === '429') return true
   const lower = String(msg || '').toLowerCase()
@@ -1317,8 +1333,11 @@ export async function probeTraeCredits(account: TraeAccount): Promise<TraeCredit
     }
   }
 
-  // Work 端点不可达或未返回有效流时，回退到免扣费的官方权益包接口
-  const ent = await fetchUserEntUsageDetails(account).catch(() => ({ ideCredits: 0, workCredits: 0, total: 0, packs: [] }))
+  // Work 端点不可达或未返回有效流时，回退到免扣费的官方权益包接口。
+  // 回退也失败时返回 null（余额未知），不再伪造 {0,0}：调用方会把 0 当成「Work 余额不足」
+  // 写回面板并给账号上 12h 冷却（2026-09-16「面板 Work 积分显示 0」的同类问题）。
+  const ent = await fetchUserEntUsageDetails(account).catch(() => null)
+  if (!ent) return null
   return {
     ideCredits: ent.ideCredits,
     workCredits: ent.workCredits,

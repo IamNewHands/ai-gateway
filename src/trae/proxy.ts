@@ -14,9 +14,10 @@ import type { Env, Provider } from '../types'
 import { withSSEKeepAlive } from '../opencode'
 import { getPerfSettings } from '../perf'
 import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_RAW_MAX_HISTORY_CHARS, TRAE_RAW_MAX_MESSAGES, TRAE_RAW_MAX_TOOL_SCHEMA_CHARS, TRAE_REMOTE_AGENT_PROBE_MS, TRAE_REMOTE_FIRST_EVENT_TIMEOUT_MS, TRAE_STATIC_MODEL_IDS, TRAE_STREAM_IDLE_TIMEOUT_MS, TRAE_WORK_CONSTANTS, isWorkModel, normalizeTraeModelName, resolveSoloFunctionForModel } from './constants'
-import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeQuotaError, isTraeRateLimitError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
+import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeAccessRejected, isTraeQuotaError, isTraeRateLimitError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
 import { isRemoteOnlyModel, RemoteQueryTooLargeError, TRAE_REMOTE_QUERY_MAX_CHARS, type HistoryBudget } from './payload'
 import { aggregateSoloSse, aggregateWorkSse, soloStreamToOpenAIStream, workStreamToOpenAIStream } from './sse'
+import { aggregateAgentV3Sse, agentV3StreamToOpenAIStream, chatAgentV3Stream } from './agent-v3'
 import { aggregateWebSse, webStreamToOpenAIStream } from './web-sse'
 import { createRemoteSession, effectiveRemoteConcurrency, preflightFirstModelEvent, streamRemoteEvents, stopRemoteSession, type RemoteSessionTrace } from './remote'
 import { countImageBlocks, historyHasToolProtocol, prepareRemoteMessages } from './remote-messages'
@@ -425,6 +426,10 @@ async function applyChatError(env: Env, providerId: string, uid: string, kind: s
       // 同一 body 换任何账号都会撞同一个参数校验，罚号只会把健康的池刷成不可用
       // （这正是「界面全绿却报无可用账号」的成因之一）。终态出口由调用方负责。
       break
+    case 'access_rejected':
+      // 通道级访问拒绝（403 + 4011 access_rejected [U002]）：同 body 换任何账号都会被拒，
+      // 与账号健康/额度/限流无关 → 不罚号。终态出口与 Work 兜底由调用方负责。
+      break
     default:
       await noteTraeError(env, providerId, uid, cd.errThreshold, cd.errMs)
   }
@@ -442,6 +447,9 @@ async function applyChatError(env: Env, providerId: string, uid: string, kind: s
  */
 async function applyStreamError(env: Env, providerId: string, uid: string, se: SOLOStreamError, cd: TraeCooldownConfig): Promise<boolean> {
   if (isTraeRequestSideError(se.code, se.msg)) return true
+  // 流内 access_rejected（业务码 4011 但 message 是通道级访问拒绝）不是限流、也不罚号。
+  // 不返回 true：它不是请求侧参数错（调用方会把 true 映射成 400 invalid_request_error）。
+  if (isTraeAccessRejected(se.msg)) return false
   if (se.code === 1005) {
     await cooldownTraeAccount(env, providerId, uid, cd.planMs, 'plan 权益不足')
   } else if (isTraeQuotaError(se.code, se.msg)) {
@@ -563,6 +571,10 @@ export async function executeWorkRequest(
         break
       } else if (status === 429 || kind === 'soft_rate') {
         await cooldownTraeWorkAccount(env, provider.id, account.uid, cd.softMs, 'work 429 rate limit')
+      } else if (kind === 'access_rejected') {
+        // 通道级访问拒绝：不是凭据失效（此前 403 落到下一分支把健康号判成 work session dead）。
+        // 与账号无关，换号无意义 → 不罚号，直接跳出轮转（由上层如实报通道被拒）。
+        break
       } else if (status === 401 || status === 403) {
         await disableTraeAccount(env, provider.id, account.uid, 'work session dead')
       } else if (status === 400 && (msg.includes('credit') || msg.includes('1005') || msg.includes('4008'))) {
@@ -604,7 +616,9 @@ export async function executeWorkRequest(
       let lastWorkErr: SOLOStreamError | null = null
       const onErr = (se: SOLOStreamError) => {
         lastWorkErr = se
-        if (se.code === 1005 || se.code === 4008) {
+        if (isTraeAccessRejected(se.msg)) {
+          // 通道级访问拒绝：不罚号、不计错误（同 SOLO applyStreamError）
+        } else if (se.code === 1005 || se.code === 4008) {
           void cooldownTraeWorkAccount(env, provider.id, account.uid, cd.planMs, 'work_credits 余额不足')
         } else if (isTraeRateLimitError(se.code, se.msg)) {
           void cooldownTraeWorkAccount(env, provider.id, account.uid, cd.softMs, `work 限流（${se.code === 4011 || se.code === 3004 || se.code === 429 ? se.code : 'rate limit'}）`)
@@ -650,7 +664,10 @@ export async function executeWorkRequest(
     const agg = aggregateWorkSse(text, workModel, { readError: workReadError })
     if (agg.err) {
       lastErr = new Error(`work stream error code=${agg.err.code} msg=${agg.err.msg}`)
-      if (agg.err.code === 1005 || agg.err.code === 4008) {
+      if (isTraeAccessRejected(agg.err.msg)) {
+        // 通道级访问拒绝：不罚号，直接跳出（换号同样被拒）
+        break
+      } else if (agg.err.code === 1005 || agg.err.code === 4008) {
         await cooldownTraeWorkAccount(env, provider.id, account.uid, cd.planMs, 'work_credits 余额不足')
       } else if (isTraeRateLimitError(agg.err.code, agg.err.msg)) {
         await cooldownTraeWorkAccount(env, provider.id, account.uid, cd.softMs, `work 限流（${agg.err.code === 4011 || agg.err.code === 3004 || agg.err.code === 429 ? agg.err.code : 'rate limit'}）`)
@@ -690,6 +707,153 @@ export async function executeWorkRequest(
       'upstream_unreachable',
       'TRAE Work 通道上游未发送 done/收尾事件（账号未被惩罚，非账号池问题）'
     )
+  }
+
+  return null
+}
+
+/**
+ * TRAE agent-v3 官方通道（`create_agent_task` + AES-256-GCM 加密体）。
+ *
+ * 2026-12-23 起上游对第三方直连 SOLO `llm_utils_chat` 返回 403 access_rejected [U002]，
+ * 官方客户端走的 create_agent_task 仍正常出字（同账号同 IP 实测 200 SSE）。
+ * 本函数是 SOLO 被拒时的第一层兜底：复用同一账号池与 SOLO 冷却字段，支持 tools
+ * （工具挂到 MCP 服务器 `client`，模型经 run_mcp 调用，回包时解包成原工具名）。
+ */
+export async function executeAgentV3Request(
+  env: Env,
+  provider: Provider,
+  body: Record<string, unknown>,
+  configName: string,
+  stream: boolean
+): Promise<Response | null> {
+  const accounts = getTraeAccounts(provider)
+  if (accounts.length === 0) return null
+
+  const cd = resolveTraeCooldown(provider)
+  const tried = new Set<string>()
+  let transportAttempts = 0
+  let retryAccount: TraeAccount | null = null
+
+  for (let i = 0; i < MAX_ROTATE + TRAE_CONNECT_DEADLINES_MS.length; i++) {
+    const account: TraeAccount | null = retryAccount ?? await pickTraeAccount(env, provider.id, accounts, tried, provider.preferTraeUid)
+    retryAccount = null
+    if (!account) break
+    tried.add(account.uid)
+
+    try {
+      if (needsTraeRefresh(account)) {
+        const res = await exchangeToken(account)
+        account.accessToken = res.accessToken
+        account.refreshToken = res.refreshToken
+        account.expiresAt = res.expiresAt
+        if (res.devicePublicKey) account.devicePublicKey = res.devicePublicKey
+        if (res.devicePrivateKey) account.devicePrivateKey = res.devicePrivateKey
+        if (res.deviceId) account.deviceId = res.deviceId
+        if (res.machineId) account.machineId = res.machineId
+        await saveTraeAccount(env, provider.id, account).catch(() => {})
+      }
+    } catch (e) {
+      const kind = (e as any).kind
+      if (kind === 'transport') {
+        transportAttempts++
+        if (transportAttempts >= MAX_TRANSPORT_ATTEMPTS) break
+      } else if (kind === 'session_dead') {
+        await disableTraeAccount(env, provider.id, account.uid, 'refresh session dead')
+      } else {
+        await cooldownTraeAccount(env, provider.id, account.uid, cd.errMs, 'refresh: ' + ((e as Error).message || '').substring(0, 120))
+      }
+      continue
+    }
+
+    let resp: Response
+    const timing: TraeConnectTiming = {}
+    try {
+      resp = await chatAgentV3Stream(account, body as Record<string, any>, configName, timing, transportStageDeadlineMs(transportAttempts))
+    } catch (e) {
+      const kind = (e as any).kind || 'client'
+      const msg = (e as any).msg || (e as Error).message || ''
+      if (kind === 'transport') {
+        transportAttempts++
+        await logTraeTransport(env, `[trae-transport] provider=${provider.id} uid=${account.uid} model=${configName}`
+          + ` phase=agent_v3 attempt=${transportAttempts}/${TRAE_CONNECT_DEADLINES_MS.length}`
+          + ` stage=${transportStageDeadlineMs(transportAttempts - 1)}ms`
+          + ` connect=${timing.connectMs ?? -1}ms timeout=${timing.connectTimeout === true}`
+          + ` err=${msg.slice(0, 160)}`)
+        if (shouldRetryOnFreshConnection(timing.connectTimeout === true, transportAttempts)) {
+          retryAccount = account
+          continue
+        }
+        break
+      }
+      // 通道级拒绝 / 请求侧参数错：同 body 换号也一样，不再轮转（也不罚号）
+      if (kind === 'access_rejected' || kind === 'client_params') break
+      await applyChatError(env, provider.id, account.uid, kind, cd)
+      continue
+    }
+
+    if (stream) {
+      if (!resp.body) return openaiError(502, 'upstream_empty', 'upstream agent_v3 returned empty body')
+      const perf = await getPerfSettings(env)
+      const keepAliveMs = perf.keepAliveMs > 0 ? perf.keepAliveMs : TRAE_KEEPALIVE_MS
+      const idleTimeoutMs = perf.idleTimeoutMs || TRAE_STREAM_IDLE_TIMEOUT_MS
+      const startedAt = Date.now()
+      let lastV3Err: SOLOStreamError | null = null
+      const onErr = (se: SOLOStreamError) => { lastV3Err = se; void applyStreamError(env, provider.id, account.uid, se, cd) }
+      const sseBody = withSSEKeepAlive(
+        agentV3StreamToOpenAIStream(resp.body, configName, onErr, (info) => {
+          const msg = `[trae-agent-v3] provider=${provider.id} uid=${account.uid} model=${configName}`
+            + ` end=truncated kind=${info.kind} content=${info.contentChars} reasoning=${info.reasoningChars}`
+            + ` toolCalls=${info.sawToolCalls} usage=${info.sawUsage}`
+          console.log(msg) // 纯诊断日志，不含密钥/敏感 token
+          writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响流 */ })
+        }, () => {
+          void noteTraeSuccess(env, provider.id, account.uid).catch(() => { /* 记账失败不影响流 */ })
+        }),
+        keepAliveMs,
+        idleTimeoutMs,
+        (reason) => {
+          const secs = Math.round((Date.now() - startedAt) / 1000)
+          const errInfo = lastV3Err ? ` errCode=${lastV3Err.code} errMsg=${lastV3Err.msg}` : ''
+          const msg = `[trae-agent-v3] provider=${provider.id} uid=${account.uid} model=${configName} end=${reason} duration=${secs}s connect=${timing.connectMs ?? -1}ms${errInfo}`
+          console.log(msg) // 纯诊断日志，不含密钥/敏感 token
+          writeLog(env, 'info', msg).catch(() => { /* 日志失败不影响流 */ })
+        }
+      )
+      return new Response(sseBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Accel-Buffering': 'no',
+          Connection: 'keep-alive',
+        },
+      })
+    }
+
+    let readError = false
+    const text = await resp.text().catch(() => { readError = true; return '' })
+    const agg = aggregateAgentV3Sse(text, configName, { readError })
+    if (agg.err) {
+      await applyStreamError(env, provider.id, account.uid, agg.err, cd)
+      continue
+    }
+    if (agg.truncated) {
+      const info = agg.truncated
+      const msg = `[trae-agent-v3-agg] provider=${provider.id} uid=${account.uid} model=${configName}`
+        + ` end=truncated kind=${info.kind} content=${info.contentChars} reasoning=${info.reasoningChars}`
+        + ` toolCalls=${info.sawToolCalls} usage=${info.sawUsage}`
+      console.log(msg) // 纯诊断日志，不含密钥/敏感 token
+      writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响流 */ })
+      continue
+    }
+    await noteTraeSuccess(env, provider.id, account.uid)
+    const out = agg.resp!
+    out['model'] = configName
+    return new Response(JSON.stringify(out), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    })
   }
 
   return null
@@ -1077,6 +1241,11 @@ async function proxyTraeRemoteRequest(
           if (kind === 'client_params') {
             terminalResponse = traeClientParamsError((e as any).msg || (e as Error).message || '', (e as any).status || 400)
           }
+          // 通道级访问拒绝：与账号无关，换号同样被拒 → 直接终态（不罚号、不轮转）。
+          if (kind === 'access_rejected') {
+            terminalResponse = openaiError(403, 'upstream_access_rejected',
+              'TRAE Remote 通道被上游拒绝（access_rejected [U002]）：非账号限流/额度问题。原始响应：' + ((e as any).msg || (e as Error).message || ''))
+          }
           break
         }
       }
@@ -1439,6 +1608,8 @@ export async function proxyTraeChatRequest(
   // Work 兜底是否已在本循环内尝试过：跳出后函数末尾还会再兜底一次，每次兜底都是
   // 2×30s 的建连等待。已在循环内试过就不再重复（同一 body、同一时刻、同一条链路）。
   let workFallbackTried = false
+  // agent-v3（create_agent_task）兜底是否已试过：SOLO 被通道级拒绝时先走官方通道。
+  let agentV3FallbackTried = false
   // 特性A：账号级并发上限与空闲回收阈值（未配置则维持原独占挑选语义）
   const concurrency = typeof provider.traeConcurrency === 'number' ? provider.traeConcurrency : 0
   const idleMs = typeof provider.traeSessionIdleMs === 'number' ? provider.traeSessionIdleMs : 0
@@ -1507,6 +1678,33 @@ export async function proxyTraeChatRequest(
       // 只会白扔健康号配额，且最终被误报成 503「账号池无可用账号」（账号其实是好的）。
       if (kind === 'client_params') {
         return traeClientParamsError((e as any).msg || (e as Error).message || '', (e as any).status || 400)
+      }
+
+      // 通道级访问拒绝（403 + 4011 access_rejected [U002]）：上游收紧了 SOLO llm_utils_chat，
+      // 与账号无关 → 不轮转账号（轮完同样 403，只会白烧预算并误报「账号池不可用」）。
+      // 先试 Work 通道（create_agent_task，官方客户端走的通道）兜底，仍失败则如实报通道被拒。
+      if (kind === 'access_rejected') {
+        // 第一层兜底：官方 create_agent_task（agent v3，AES-256-GCM 加密体）。
+        // 同账号同 IP 走官方通道仍能出字（2026-12-23 实测），且支持 tools（经 MCP run_mcp）。
+        if (!agentV3FallbackTried) {
+          agentV3FallbackTried = true
+          const v3Resp = await executeAgentV3Request(env, provider, body, configName, stream)
+          if (v3Resp) return v3Resp
+        }
+        // 第二层兜底：Work 通道（消费 work_credits，不支持 tools）。
+        if (!hasTools && !workFallbackTried) {
+          workFallbackTried = true
+          const fallbackResp = await executeWorkRequest(env, provider, body, configName, prompt, stream)
+          if (fallbackResp) return fallbackResp
+        }
+        return openaiError(
+          403,
+          'upstream_access_rejected',
+          'TRAE SOLO 通道被上游拒绝（HTTP 403, code 4011, access_rejected [U002]）：' +
+            '上游已限制第三方客户端直连 llm_utils_chat，非账号限流/额度问题；' +
+            '官方 create_agent_task 兜底也未成功。' +
+            ' 原始响应：' + ((e as any).msg || (e as Error).message || '')
+        )
       }
 
       // 核心容灾降级：若 SOLO 通道因额度耗尽（4008/1005 plan_limit）、限流（429 soft_rate）

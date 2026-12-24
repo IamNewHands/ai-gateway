@@ -1,0 +1,270 @@
+import { describe, it, expect } from 'vitest'
+import {
+  AGENT_V3_BASE_KEY_HEX,
+  agentV3Headers,
+  agentV3ModelName,
+  agentV3StreamToOpenAIStream,
+  agentV3Tools,
+  aggregateAgentV3Sse,
+  buildAgentV3Payload,
+  flattenAgentV3Messages,
+  mergeAgentV3ToolArgs,
+  sealAgentV3Body,
+  unwrapAgentV3ToolCall,
+} from './agent-v3'
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16)
+  return out
+}
+
+async function unseal(body: string, pin: string, at: string): Promise<string> {
+  const raw = Uint8Array.from(atob(body), (c) => c.charCodeAt(0))
+  const nonce = raw.slice(0, 12)
+  const ct = raw.slice(12)
+  const keyBytes = hexToBytes(AGENT_V3_BASE_KEY_HEX)
+  const salt = hexToBytes(pin)
+  for (let i = 0; i < 8; i++) keyBytes[i] ^= salt[i]
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt'])
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: nonce, additionalData: new TextEncoder().encode(at), tagLength: 128 },
+    key,
+    ct
+  )
+  return new TextDecoder().decode(pt)
+}
+
+function sseStream(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text))
+      controller.close()
+    },
+  })
+}
+
+async function collect(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader()
+  const dec = new TextDecoder()
+  let out = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    out += dec.decode(value, { stream: true })
+  }
+  return out
+}
+
+function dataFrames(sse: string): any[] {
+  const out: any[] = []
+  for (const line of sse.split('\n')) {
+    const t = line.trim()
+    if (!t.startsWith('data:')) continue
+    const data = t.slice(5).trim()
+    if (data === '[DONE]') { out.push('[DONE]'); continue }
+    try { out.push(JSON.parse(data)) } catch { /* ignore */ }
+  }
+  return out
+}
+
+const ACCOUNT: any = {
+  uid: 'u_agent_v3',
+  accessToken: 'tok',
+  refreshToken: 'ref',
+  expiresAt: Date.now() + 3600_000,
+  deviceId: '123456789012345',
+  machineId: 'a'.repeat(64),
+}
+
+describe('sealAgentV3Body：AES-256-GCM 加密体', () => {
+  it('可用 BASE_KEY + salt(pin) + AAD(at) 还原明文', async () => {
+    const salt = hexToBytes('0102030405060708')
+    const nonce = new Uint8Array(12).map((_, i) => i)
+    const plain = JSON.stringify({ hello: '世界' })
+    const sealed = await sealAgentV3Body(plain, { salt, nonce, at: 1700000000 })
+    expect(sealed.pin).toBe('0102030405060708')
+    expect(sealed.at).toBe('1700000000')
+    expect(await unseal(sealed.body, sealed.pin, sealed.at)).toBe(plain)
+    // base64(nonce[12] || ct+tag)：长度 = 12 + 明文长度 + 16(tag)
+    const raw = Uint8Array.from(atob(sealed.body), (c) => c.charCodeAt(0))
+    expect(raw.length).toBe(12 + new TextEncoder().encode(plain).length + 16)
+  })
+
+  it('错 pin（salt）解不开', async () => {
+    const sealed = await sealAgentV3Body('x', { at: 1700000000 })
+    await expect(unseal(sealed.body, '0000000000000000', sealed.at)).rejects.toBeTruthy()
+  })
+})
+
+describe('agentV3Headers：官方客户端头集', () => {
+  it('包含加密头与设备头', async () => {
+    const sealed = await sealAgentV3Body('{}')
+    const h = agentV3Headers(ACCOUNT, sealed)
+    expect(h['User-Agent']).toBe('TraeClient/TTNet')
+    expect(h['Authorization']).toBe('Cloud-IDE-JWT tok')
+    expect(h['X-Request-Pin']).toBe(sealed.pin)
+    expect(h['X-Requested-At']).toBe(sealed.at)
+    expect(h['X-Device-Id']).toBe('123456789012345')
+    expect(h['X-Machine-Id']).toBe('a'.repeat(64))
+    expect(h['X-Uid']).toBe('u_agent_v3')
+    expect(h['X-App-Id']).toBe('6eefa01c-1036-4c7e-9ca5-d891f63bfcd8')
+    expect(h['X-Ide-Version']).toBe('3.4.38')
+    expect(h['X-Ide-Version-Code']).toBe('20261124')
+    expect(h['X-Device-Brand']).toBe('All%20Series')
+  })
+})
+
+describe('agentV3ModelName：剥后缀', () => {
+  it('剥 __suffix 与 -max', () => {
+    expect(agentV3ModelName('deepseek-v4.1-flash-1214')).toBe('deepseek-v4.1-flash-1214')
+    expect(agentV3ModelName('deepseek-v4.1-flash-1214__solo')).toBe('deepseek-v4.1-flash-1214')
+    expect(agentV3ModelName('kimi-k3.2-flash-max')).toBe('kimi-k3.2-flash')
+  })
+})
+
+describe('flattenAgentV3Messages / buildAgentV3Payload', () => {
+  it('system → custom_agent_prompt，user/assistant/tool 拍平成 prompt', () => {
+    const flat = flattenAgentV3Messages([
+      { role: 'system', content: '你是助手' },
+      { role: 'user', content: '查天气' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"北京"}' } }] },
+      { role: 'tool', tool_call_id: 'call_1', name: 'get_weather', content: '晴 25℃' },
+    ])
+    expect(flat.system).toBe('你是助手')
+    expect(flat.prompt).toContain('User: 查天气')
+    expect(flat.prompt).toContain('[Assistant called tool get_weather (call_id=call_1) with arguments: {"city":"北京"}]')
+    expect(flat.prompt).toContain('Tool result (call_id=call_1, name=get_weather):\n晴 25℃')
+  })
+
+  it('tools 挂到 MCP 服务器 client，prompt 末尾附工具约定', () => {
+    const body = {
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'get_weather', description: '查天气', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }],
+    }
+    const p = buildAgentV3Payload(body, ACCOUNT, 'deepseek-v4.1-flash-1214__solo')
+    expect(p['agent_type']).toBe('solo_agent')
+    expect(p['function']).toBe('solo_agent')
+    expect(p['mode_type']).toBe(2)
+    expect(p['is_solo_mode']).toBe(true)
+    expect(p['config_name']).toBe('deepseek-v4.1-flash-1214')
+    expect(p['model_name']).toBe('deepseek-v4.1-flash-1214')
+    expect(p['device_id']).toBe('123456789012345')
+    expect(p['mcp_tool_name']).toEqual({ client: ['get_weather'] })
+    expect(p['mcp_tool_list'][0].server_name).toBe('client')
+    expect(p['mcp_tool_list'][0].tools[0].full_label).toBe('client_get_weather')
+    expect(typeof p['mcp_tool_list'][0].tools[0].input_schema).toBe('string')
+    const vars = JSON.parse(p['render_context'].variables)
+    expect(vars.raw_input).toContain('Available tools: get_weather.')
+    expect(vars.powered_by).toBe('deepseek-v4.1-flash-1214')
+    expect(p['user_input'].messages[0].text_content).toBe(vars.raw_input)
+  })
+
+  it('无 tools 时 mcp_tool_list 为空数组、mcp_tool_name 为空对象', () => {
+    const t = agentV3Tools(undefined)
+    expect(t.mcp_tool_list).toEqual([])
+    expect(t.mcp_tool_name).toEqual({})
+    const p = buildAgentV3Payload({ messages: [{ role: 'user', content: 'hi' }] }, ACCOUNT, 'glm-5.2')
+    expect(p['mcp_tool_list']).toEqual([])
+    expect(p['mcp_tool_name']).toEqual({})
+  })
+})
+
+describe('mergeAgentV3ToolArgs / unwrapAgentV3ToolCall', () => {
+  it('累计快照参数取最后完整值', () => {
+    expect(mergeAgentV3ToolArgs(['{"city":"北"}', '{"city":"北京"}'])).toBe('{"city":"北京"}')
+  })
+
+  it('按 key 增量参数拼接', () => {
+    const merged = mergeAgentV3ToolArgs(['{"city":"北"}', '{"city":"京"}', '{"unit":"c"}'])
+    expect(JSON.parse(merged)).toEqual({ city: '北京', unit: 'c' })
+  })
+
+  it('run_mcp 包装解包成原工具名与参数', () => {
+    const r = unwrapAgentV3ToolCall('run_mcp', '{"server_name":"client","tool_name":"get_weather","args":{"city":"北京"}}')
+    expect(r.name).toBe('get_weather')
+    expect(JSON.parse(r.arguments)).toEqual({ city: '北京' })
+  })
+
+  it('args 被双编码成 JSON 字符串也能解包', () => {
+    const r = unwrapAgentV3ToolCall('run_mcp', JSON.stringify({ server_name: 'client', tool_name: 'get_weather', args: '{"city":"北京"}' }))
+    expect(r.name).toBe('get_weather')
+    expect(JSON.parse(r.arguments)).toEqual({ city: '北京' })
+  })
+})
+
+const V3_SSE = [
+  'event: thought',
+  'data: {"reasoning_content":"想一想","thought":""}',
+  '',
+  'event: output',
+  'data: {"response":"你好","reasoning_content":""}',
+  '',
+  'event: tool_call',
+  'data: {"toolcall_id":"call_1","tool_name":"run_mcp","arguments":"{\\"server_name\\":\\"client\\",\\"tool_name\\":\\"get_weather\\",\\"args\\":{\\"city\\":\\"北京\\"}}"}',
+  '',
+  'event: token_usage',
+  'data: {"prompt_tokens":10,"completion_tokens":5}',
+  '',
+  'event: done',
+  'data: {"finish_reason":"stop"}',
+  '',
+  '',
+].join('\n')
+
+describe('agentV3StreamToOpenAIStream', () => {
+  it('thought/output/tool_call → OpenAI SSE（正文 + 推理 + 解包后的工具调用）', async () => {
+    const sse = await collect(agentV3StreamToOpenAIStream(sseStream(V3_SSE), 'deepseek-v4.1-flash-1214'))
+    const frames = dataFrames(sse)
+    const chunks = frames.filter((f) => f && typeof f === 'object' && f.object === 'chat.completion.chunk')
+    const content = chunks.map((c) => c.choices[0].delta.content || '').join('')
+    const reasoning = chunks.map((c) => c.choices[0].delta.reasoning_content || '').join('')
+    expect(content).toBe('你好')
+    expect(reasoning).toBe('想一想')
+    const toolChunks = chunks.filter((c) => c.choices[0].delta.tool_calls)
+    expect(toolChunks.length).toBe(1)
+    expect(toolChunks[0].choices[0].delta.tool_calls[0].function.name).toBe('get_weather')
+    expect(JSON.parse(toolChunks[0].choices[0].delta.tool_calls[0].function.arguments)).toEqual({ city: '北京' })
+    const finish = chunks.filter((c) => c.choices[0].finish_reason).map((c) => c.choices[0].finish_reason)
+    expect(finish).toContain('tool_calls')
+    expect(frames[frames.length - 1]).toBe('[DONE]')
+  })
+
+  it('流内 error 帧：注入 error 帧并触发 onErr', async () => {
+    const errs: any[] = []
+    const sse = await collect(agentV3StreamToOpenAIStream(
+      sseStream('event: error\ndata: {"code":4011,"message":"access_rejected [U002]"}\n\n'),
+      'glm-5.2',
+      (se) => errs.push(se)
+    ))
+    expect(errs.length).toBe(1)
+    expect(errs[0].code).toBe(4011)
+    expect(sse).toContain('agent_v3 error')
+  })
+})
+
+describe('aggregateAgentV3Sse', () => {
+  it('聚合正文/推理/工具调用/用量', () => {
+    const agg = aggregateAgentV3Sse(V3_SSE, 'deepseek-v4.1-flash-1214')
+    expect(agg.err).toBeNull()
+    expect(agg.truncated).toBeNull()
+    const msg = agg.resp!.choices[0].message
+    expect(msg.content).toBe('你好')
+    expect(msg.reasoning_content).toBe('想一想')
+    expect(msg.tool_calls[0].function.name).toBe('get_weather')
+    expect(agg.resp!.choices[0].finish_reason).toBe('tool_calls')
+    expect(agg.resp!.usage).toBeTruthy()
+  })
+
+  it('没收到 done → truncated（不当作成功）', () => {
+    const agg = aggregateAgentV3Sse('event: output\ndata: {"response":"半句"}\n\n', 'glm-5.2')
+    expect(agg.truncated?.kind).toBe('no_done')
+    expect(agg.resp!.choices[0].finish_reason).toBe('length')
+  })
+
+  it('error 事件 → err', () => {
+    const agg = aggregateAgentV3Sse('event: error\ndata: {"code":4011,"message":"access_rejected [U002]"}\n\n', 'glm-5.2')
+    expect(agg.err?.code).toBe(4011)
+    expect(agg.resp).toBeNull()
+  })
+})

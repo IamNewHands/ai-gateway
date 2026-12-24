@@ -217,3 +217,92 @@ describe('错误计数时序：建连成功不再清零 errCount', () => {
     })
   })
 })
+
+describe('access_rejected：通道级访问拒绝不是限流（2026-12-24）', () => {
+  const BODY = '{"code":4011,"message":"access_rejected [U002]"}'
+
+  it('classifyTraeError(403, access_rejected) → access_rejected；真限流文案仍 → soft_rate', () => {
+    expect(classifyTraeError(403, BODY)).toBe('access_rejected')
+    expect(classifyTraeError(403, '{"code":4011,"message":"We\'re sorry, your requests have exceeded the rate limit."}')).toBe('soft_rate')
+  })
+
+  it('isTraeRateLimitError：同码 4011 的 access_rejected 不算限流', () => {
+    expect(isTraeRateLimitError(4011, 'access_rejected [U002]')).toBe(false)
+    expect(isTraeRateLimitError(4011, "We're sorry, your requests have exceeded the rate limit.")).toBe(true)
+  })
+
+  it('流内 4011 access_rejected：不写 SOLO 冷却', async () => {
+    const env = makeEnv()
+    const provider = makeProvider('trae-ar-stream')
+    await withSoloSse(
+      () => soloSse({ code: 4011, message: 'access_rejected [U002]' }),
+      async () => {
+        await streamOnce(env, provider)
+        await new Promise((r) => setTimeout(r, 30))
+        const pool = await readTraePool(env, provider.id)
+        expect(pool[UID]?.until ?? 0).toBe(0)
+        expect(pool[UID]?.errCount ?? 0).toBe(0)
+      },
+    )
+  })
+
+  it('HTTP 403 access_rejected → 自动切 create_agent_task 官方通道出字，不罚号', async () => {
+    const env = makeEnv()
+    const provider = makeProvider('trae-ar-http')
+    const original = globalThis.fetch
+    let v3Calls = 0
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input)
+      if (url.includes('/api/agent/v3/llm_utils_chat')) {
+        return new Response(BODY, { status: 403, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/agent/v3/create_agent_task')) {
+        v3Calls++
+        const sse = 'event: thought\ndata: {"thought":"兜底成功"}\n\nevent: done\ndata: {"finish_reason":"stop"}\n\n'
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      return new Response('nope', { status: 404 })
+    }) as unknown as typeof fetch
+    try {
+      const resp = await proxyTraeChatRequest(env, provider, {
+        model: 'glm-5.2',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: false,
+      })
+      expect(v3Calls).toBe(1)
+      expect(resp.status).toBe(200)
+      const body = await resp.json() as any
+      expect(body.choices[0].message.content).toBe('兜底成功')
+      const pool = await readTraePool(env, provider.id)
+      expect(pool[UID]?.until ?? 0).toBe(0)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
+  it('HTTP 403 access_rejected 且 create_agent_task 也被拒：回 403 upstream_access_rejected，不罚号', async () => {
+    const env = makeEnv()
+    const provider = makeProvider('trae-ar-http2')
+    const original = globalThis.fetch
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input)
+      if (url.includes('/api/agent/v3/llm_utils_chat') || url.includes('/api/agent/v3/create_agent_task')) {
+        return new Response(BODY, { status: 403, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('nope', { status: 404 })
+    }) as unknown as typeof fetch
+    try {
+      const resp = await proxyTraeChatRequest(env, provider, {
+        model: 'glm-5.2',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: false,
+      })
+      expect(resp.status).toBe(403)
+      expect(await resp.text()).toContain('upstream_access_rejected')
+      const pool = await readTraePool(env, provider.id)
+      expect(pool[UID]?.until ?? 0).toBe(0)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+})

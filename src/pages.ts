@@ -3722,8 +3722,10 @@ function traeStatus(id) {
           const until = untilParts.join('<br>')
 
           const reasons = []
-          if (a.reason) reasons.push('SOLO: ' + escapeHtml(a.reason))
-          if (a.workReason) reasons.push('Work: ' + escapeHtml(a.workReason))
+          // 只在对应通道确实冷却（或账号已禁用）时显示原因：否则旧的 reason 会跟「Work 冷却」并存，
+          // 看起来像两个通道同时出问题（2026-12-24 现场：状态 Work 冷却却显示 SOLO: 429 rate limit）。
+          if (a.reason && (soloCool || isDis)) reasons.push('SOLO: ' + escapeHtml(a.reason))
+          if (a.workReason && (workCool || isDis)) reasons.push('Work: ' + escapeHtml(a.workReason))
           const reasonHtml = reasons.length ? '<br><small>' + reasons.join('; ') + '</small>' : ''
 
           const ci = ciByUid[a.uid]
