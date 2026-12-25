@@ -867,6 +867,23 @@ export async function executeAgentV3Request(
     let readError = false
     const text = await resp.text().catch(() => { readError = true; return '' })
     const agg = aggregateAgentV3Sse(text, configName, { readError })
+    // 上游以 `task_completion=false` 收尾且零产出 = 拒答：不是账号故障，换号重放大概率同样被拒，
+    // 继续轮转只会白烧轮转位，最后还会落进「503 账号池无可用账号」——把上游拒答误报成池坏了。
+    // 直接回具名 502（可重试、不罚号），与流式路径的 upstream_no_content 错误帧同一口径。
+    if (agg.truncated?.kind === 'no_content') {
+      const info = agg.truncated
+      const msg = '[trae-agent-v3-agg] provider=' + provider.id + ' uid=' + account.uid + ' model=' + configName
+        + ' end=no_content content=' + info.contentChars + ' reasoning=' + info.reasoningChars
+        + ' toolCalls=' + info.sawToolCalls + ' usage=' + info.sawUsage
+      console.log(msg) // 纯诊断日志，不含密钥/敏感 token
+      writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响流 */ })
+      return openaiError(
+        502,
+        'upstream_no_content',
+        'TRAE agent-v3 上游以 task_completion=false 收尾且零产出（拒答，非正常空回复）：'
+          + '不是账号限流/额度问题，换号重放同样被拒。'
+      )
+    }
     if (agg.err) {
       await applyStreamError(env, provider.id, account.uid, agg.err, cd)
       continue

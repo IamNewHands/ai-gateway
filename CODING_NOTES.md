@@ -719,3 +719,45 @@ Cline 的「账号徽章 + 账号名」那套被搬到了 OpenCode 提供商卡�
 - 与 Cline 行共用布局思路但**用独立类名** `.acct-key-row` / `.ok-tok` / `.ok-lbl`：两者语义不同，
   将来调宽度不该牵动另一方。每行另有自己的 `ktr-<id>-<idx>` 结果区，多行并发测试不再互相覆盖。
 - 客户端脚本版本戳 `OPENCODE_ACCT_UI_VERSION`（渲染成 `data-ok-ui`），改这块行为就 bump 它。
+## agent-v3 `task_completion=false` 且零产出：不得伪装成正常空回复（2026-12-25）
+
+**现场**：2026-12-25 下午，DSH 侧 `dsh-connect-trae` 4.20.1（已含「SOLO 403 → create_agent_task」修复）
+连续三次在长历史 + 工具结果累积的深轮次（step 13/27/18，body 115–140 KB、`reasoningEffort: high`）报
+`Trae refused the request · upstream: agent-v3 ended with task_completion=false and no content`。
+同一天 `access_rejected` / `llm_utils_chat` 命中 0 次，说明那条通道级兜底是生效的，这是**另一个**故障。
+
+**上游行为**：HTTP 200、SSE 正常，`turn_completion` 事件带 `task_completion=false`，全程无 thought/output/tool_call。
+这不是「空回复成功」，是上游拒答。
+
+**本仓原来的两处缺陷**：
+
+- 流式 `agentV3StreamToOpenAIStream` 把 `turn_completion` 当正常终止，无条件合成
+  `finish_reason=stop` + `[DONE]` → 客户端拿到空答案却记成功，既不报错也不重试；
+- 非流式 `aggregateAgentV3Sse` 同理，且 `task_completion` 字段整个仓库都没读；截断检测只在
+  `sawDone === false` 时触发，这里 `sawDone` 已被置 true，兜不住。
+
+**修复口径**（与 `sse.ts` 2026-09-27 那一族的纪律对齐）：
+
+- 流式：`task_completion === false` 且零产出 → 发具名 error 帧 `upstream_no_content` + `[DONE]`，
+  **不补 `finish_reason`**（避免宽松客户端读成正常收尾）。严格客户端（`openai` SDK）见
+  `data:{"error":...}` 即抛 APIError 走可重试失败；
+- 非流式：聚合结果标 `truncated.kind = no_content`，`proxy.ts` 的 agent-v3 聚合出口直接回
+  **502 `upstream_no_content`**，**不轮转账号** —— 换号重放大概率同样被拒（同 body 同 IP 稳定复现），
+  继续轮转只会白烧轮转位，最后落进「503 账号池无可用账号」，把上游拒答误报成池坏了；
+- **刻意不走 `onErr` / `applyStreamError`**：这不是账号故障（不是限流、不是额度、不是鉴权），
+  一旦进错误通道就违反本文件开头那条铁律「连接层/收尾层失败不是账号故障，禁止罚号」。
+
+**同时补齐的收尾原因归一化**：新增 `mapAgentV3FinishReason`，读上游 `turn_completion` 里的
+`finish_reason` / `stop_reason`（Anthropic 风格 `end_turn` / `tool_use` / `max_tokens`）。
+此前一律硬写 `stop`/`tool_calls`，会把「被 `max_tokens` 截断」谎报成正常收尾。
+**有工具调用时恒返回 `tool_calls`**，不让上游写的 `stop` 覆盖它 —— 否则客户端会把「等工具结果续轮」
+误判成「本轮已结束」，工具循环当场断掉。
+
+**验证**：`src/trae/agent-v3.test.ts` 新增 5 例（流式错误帧 + 不补 finish_reason、有内容时不误伤、
+非流式聚合标记、`mapAgentV3FinishReason` 三向映射与 tool_calls 优先级）；
+`npx vitest run --pool=threads` 全量 164 文件 / 3766 例通过，`npx tsc --noEmit` 干净。
+
+**没做的**：v4.20.1 的 CN 图片上传（`get_resource_upload_url` → CRC32 PUT → `commit_resource_upload_result`）
+与 UID 融合归一化未移植；ai-gateway 的 agent-v3 里图片块仍拍平成 `[an image, which this model can't see]`。
+命中率也低：插件把 CN 主对话整体切到 agent-v3，网关只在 SOLO 撞 403 `access_rejected` 时才兜底。
+

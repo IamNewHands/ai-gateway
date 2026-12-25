@@ -8,6 +8,7 @@ import {
   aggregateAgentV3Sse,
   buildAgentV3Payload,
   flattenAgentV3Messages,
+  mapAgentV3FinishReason,
   mergeAgentV3ToolArgs,
   sealAgentV3Body,
   unwrapAgentV3ToolCall,
@@ -268,3 +269,52 @@ describe('aggregateAgentV3Sse', () => {
     expect(agg.resp).toBeNull()
   })
 })
+
+describe('task_completion=false 且零产出：不得伪装成正常空回复（2026-12-25）', () => {
+  const NL = String.fromCharCode(10)
+  const NO_CONTENT_SSE = ['event: turn_completion', 'data: {"task_completion":false}', '', ''].join(NL)
+
+  it('流式：发具名 error 帧 upstream_no_content，不补 finish_reason', async () => {
+    const truncs: any[] = []
+    const sse = await collect(agentV3StreamToOpenAIStream(
+      sseStream(NO_CONTENT_SSE),
+      'deepseek-v4.1-flash-1214',
+      undefined,
+      (info) => truncs.push(info)
+    ))
+    const frames = dataFrames(sse)
+    const errFrame = frames.find((f) => f && f.error)
+    expect(errFrame.error.code).toBe('upstream_no_content')
+    const chunks = frames.filter((f) => f && f.object === 'chat.completion.chunk')
+    expect(chunks.some((c) => c.choices[0].finish_reason)).toBe(false)
+    expect(truncs.map((t) => t.kind)).toEqual(['no_content'])
+    expect(frames[frames.length - 1]).toBe('[DONE]')
+  })
+
+  it('有内容时 task_completion=false 不误伤', async () => {
+    const sse = await collect(agentV3StreamToOpenAIStream(
+      sseStream(['event: output', 'data: {"response":"半句"}', '', '', 'event: turn_completion', 'data: {"task_completion":false}', '', ''].join(NL)),
+      'glm-5.2'
+    ))
+    expect(sse).not.toContain('upstream_no_content')
+  })
+
+  it('非流式：aggregate 标 truncated.kind=no_content', () => {
+    const agg = aggregateAgentV3Sse(NO_CONTENT_SSE, 'deepseek-v4.1-flash-1214')
+    expect(agg.err).toBeNull()
+    expect(agg.truncated?.kind).toBe('no_content')
+  })
+})
+
+describe('mapAgentV3FinishReason：上游收尾原因归一化', () => {
+  it('end_turn → stop、max_tokens → length、tool_use → tool_calls', () => {
+    expect(mapAgentV3FinishReason('end_turn')).toBe('stop')
+    expect(mapAgentV3FinishReason('max_tokens')).toBe('length')
+    expect(mapAgentV3FinishReason('tool_use')).toBe('tool_calls')
+  })
+
+  it('有工具调用时恒为 tool_calls', () => {
+    expect(mapAgentV3FinishReason('stop', true)).toBe('tool_calls')
+  })
+})
+

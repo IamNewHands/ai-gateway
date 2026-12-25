@@ -505,6 +505,25 @@ export function mergeAgentV3ToolArgs(frags: string[]): string {
   return JSON.stringify(out)
 }
 
+/**
+ * 收尾原因归一化：上游 `finish_reason` / `stop_reason` → OpenAI `finish_reason`。
+ *
+ * 上游用 Anthropic 风格（`end_turn` / `tool_use` / `max_tokens`）。此前一律硬写
+ * stop/tool_calls，会把「被 max_tokens 截断」谎报成正常收尾（同 sse.ts 2026-09-27
+ * 那类静默截断）。认不出的取值退回 stop/tool_calls，保持旧行为。
+ */
+export function mapAgentV3FinishReason(reason: string, hasToolCalls = false): string {
+  // 有工具调用时 OpenAI 语义固定为 tool_calls：上游常把收尾原因写成 stop，直接跟它走
+  // 会让客户端把「等工具结果续轮」误判成「本轮已结束」，工具循环当场断掉。
+  if (hasToolCalls) return 'tool_calls'
+  const v = String(reason || '').trim().toLowerCase()
+  if (v === 'end_turn') return 'stop'
+  if (v === 'tool_use') return 'tool_calls'
+  if (v === 'max_tokens') return 'length'
+  if (v === 'stop' || v === 'length' || v === 'tool_calls' || v === 'content_filter' || v === 'network_error') return v
+  return 'stop'
+}
+
 /** 解包 run_mcp 包装：run_mcp{server_name,tool_name,args} → (原工具名, 参数字符串)。 */
 export function unwrapAgentV3ToolCall(name: string, argsJson: string): { name: string; arguments: string } {
   const isJson = (s: string): boolean => {
@@ -569,6 +588,10 @@ export function agentV3StreamToOpenAIStream(
       let sentRole = false
       let sawDone = false
       let pendingUsage: Record<string, any> | null = null
+      /** 上游 `turn_completion.task_completion`：false + 零产出 = 拒答（见 emitNoContent）。 */
+      let taskCompletion: boolean | undefined
+      /** 上游收尾事件里的 `finish_reason` / `stop_reason`（end_turn / max_tokens 等）。 */
+      let upstreamFinish = ''
       let contentChars = 0
       let reasoningChars = 0
       let firstOutputNotified = false
@@ -609,7 +632,40 @@ export function agentV3StreamToOpenAIStream(
 
       const writeDone = (): void => { controller.enqueue(encodeSse('[DONE]')) }
 
+      /** 零产出：既没有正文/推理，也没有工具调用。 */
+      const sawAnyOutput = (): boolean => contentChars > 0 || reasoningChars > 0 || toolAcc.size > 0
+
+      /**
+       * 上游以 `task_completion=false` 收尾且全程零产出 = 拒答，不是「空回复成功」。
+       *
+       * 此前这里无条件合成 finish_reason + [DONE]：客户端拿到空答案却以为成功，既不报错
+       * 也不重试（2026-12-25 DSH 实测：长历史 + 工具结果累积后反复触发，同一条件下
+       * dsh-connect-trae 报 "agent-v3 ended with task_completion=false and no content"）。
+       *
+       * 现在发具名 error 帧：OpenAI 官方 SDK 见到 `data:{"error":...}` 即抛 APIError，
+       * 客户端据此走可重试失败；这里**不补 finish_reason**，避免宽松客户端读成正常收尾。
+       * 刻意不走 onErr（流内业务错误通道）：这不是账号故障，不能触发罚号/冷却。
+       */
+      const emitNoContent = (): void => {
+        if (onTruncated) {
+          try {
+            onTruncated({ kind: 'no_content', contentChars, reasoningChars, sawToolCalls: toolAcc.size > 0, sawUsage: pendingUsage !== null })
+          } catch { /* 诊断回调不得影响流 */ }
+        }
+        const errFrame = {
+          error: {
+            message: 'Trae agent-v3 上游以 task_completion=false 收尾且零产出（拒答，非正常空回复）',
+            type: 'upstream_no_content',
+            code: 'upstream_no_content',
+          },
+        }
+        controller.enqueue(encodeSse(JSON.stringify(errFrame)))
+        writeDone()
+        sawDone = true
+      }
+
       const emitTerminal = (): void => {
+        if (taskCompletion === false && !sawAnyOutput()) { emitNoContent(); return }
         const calls = resolveToolCalls(toolAcc)
         for (let i = 0; i < calls.length; i++) {
           const tc = calls[i]
@@ -622,7 +678,7 @@ export function agentV3StreamToOpenAIStream(
             }],
           }, '')
         }
-        writeChunk({}, calls.length > 0 ? 'tool_calls' : 'stop')
+        writeChunk({}, mapAgentV3FinishReason(upstreamFinish, calls.length > 0))
         writeDone()
         sawDone = true
       }
@@ -697,6 +753,11 @@ export function agentV3StreamToOpenAIStream(
           }
           case 'done':
           case 'turn_completion': {
+            if (event === 'turn_completion' && typeof payload.task_completion === 'boolean') {
+              taskCompletion = payload.task_completion
+            }
+            const reason = payload.finish_reason ?? payload.stop_reason
+            if (typeof reason === 'string' && reason) upstreamFinish = reason
             emitTerminal()
             break
           }
@@ -777,6 +838,10 @@ export function aggregateAgentV3Sse(
   let usage: Record<string, any> | null = null
   let upstreamErr: SOLOStreamError | null = null
   let sawDone = false
+  /** 上游 `turn_completion.task_completion`：false + 零产出 = 拒答（同流式 emitNoContent）。 */
+  let taskCompletion: boolean | undefined
+  /** 上游收尾事件里的 `finish_reason` / `stop_reason`。 */
+  let upstreamFinish = ''
   let currentEvent = ''
   const toolAcc = new Map<string, AgentV3ToolAccum>()
   for (const rawLine of text.split('\n')) {
@@ -815,7 +880,13 @@ export function aggregateAgentV3Sse(
         break
       }
       case 'done':
-      case 'turn_completion': { sawDone = true; break }
+      case 'turn_completion': {
+        if (event === 'turn_completion' && typeof payload.task_completion === 'boolean') taskCompletion = payload.task_completion
+        const reason = payload.finish_reason ?? payload.stop_reason
+        if (typeof reason === 'string' && reason) upstreamFinish = reason
+        sawDone = true
+        break
+      }
       case 'error': {
         upstreamErr = { code: Number(payload.code || evObj.code || 500) || 500, msg: String(payload.message || evObj.message || 'upstream agent_v3 error') }
         break
@@ -829,7 +900,12 @@ export function aggregateAgentV3Sse(
   if (calls.length > 0) {
     message['tool_calls'] = calls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } }))
   }
-  let finishReason = calls.length > 0 ? 'tool_calls' : 'stop'
+  /**
+   * `task_completion=false` 且零产出 = 上游拒答，不能落成 200 + finish_reason=stop：
+   * 客户端会当成功，既不重试也无从归因（同流式 emitNoContent）。
+   */
+  const noContent = taskCompletion === false && fullContent === '' && fullReasoning === '' && calls.length === 0
+  let finishReason = mapAgentV3FinishReason(upstreamFinish, calls.length > 0)
   if (!sawDone && calls.length === 0) finishReason = 'length'
   const resp: Record<string, any> = {
     id: `chatcmpl-${Date.now()}`,
@@ -839,8 +915,8 @@ export function aggregateAgentV3Sse(
     choices: [{ index: 0, message, finish_reason: finishReason }],
   }
   if (usage) resp['usage'] = usage
-  const truncated = sawDone ? null : {
-    kind: opts?.readError ? 'read_error' : 'no_done',
+  const truncated = sawDone && !noContent ? null : {
+    kind: noContent ? 'no_content' : opts?.readError ? 'read_error' : 'no_done',
     contentChars: fullContent.length,
     reasoningChars: fullReasoning.length,
     sawToolCalls: calls.length > 0,
