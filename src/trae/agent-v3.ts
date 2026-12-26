@@ -23,6 +23,15 @@ export const AGENT_V3_VERSION = '3.4.38'
 export const AGENT_V3_VERSION_CODE = '20261124'
 /** 客户端内置 AES 基钥（32 字节 hex）。上游轮换后需用 frida 重抓。 */
 export const AGENT_V3_BASE_KEY_HEX = '6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955'
+/** Trae CN 2026-12-26 起对 available_tool_list 增加数量校验：0/9 项返回 403/4011，10/16 项才放行。 */
+export const AGENT_V3_AVAILABLE_TOOL_SLOTS = 16
+
+/** 真实工具名以 `client_<name>` 挂进 available_tool_list，并用唯一占位槽补足到 16 项。 */
+export function availableToolListForUpstream(available: readonly string[]): string[] {
+  const names = [...new Set(available.map((name) => name.trim()).filter((name) => name !== ''))]
+  const length = Math.max(AGENT_V3_AVAILABLE_TOOL_SLOTS, names.length)
+  return Array.from({ length }, (_, index) => names[index] ?? `__trae_client_tool_slot_${index}`)
+}
 
 function hexToBytes(hex: string): Uint8Array {
   const out = new Uint8Array(hex.length / 2)
@@ -366,7 +375,7 @@ export function buildAgentV3Payload(
     },
     history_id_list: [],
     missing_history: null,
-    available_tool_list: [],
+    available_tool_list: availableToolListForUpstream(tools.names.map((name) => `client_${name}`)),
     mcp_tool_list: tools.mcp_tool_list,
     mcp_tool_name: tools.mcp_tool_name,
     render_context: { variables: JSON.stringify(variables), references: {} },
@@ -524,19 +533,29 @@ export function mapAgentV3FinishReason(reason: string, hasToolCalls = false): st
   return 'stop'
 }
 
-/** 解包 run_mcp 包装：run_mcp{server_name,tool_name,args} → (原工具名, 参数字符串)。 */
-export function unwrapAgentV3ToolCall(name: string, argsJson: string): { name: string; arguments: string } {
+/**
+ * 解包 run_mcp 包装：run_mcp{server_name,tool_name,args} → (原工具名, 参数字符串)。
+ * 传入 allowedNames 时拒绝占位槽与任何未声明工具（返回空名，由调用方丢弃），
+ * 避免模型把 `__trae_client_tool_slot_*` 当成可执行工具下发。
+ */
+export function unwrapAgentV3ToolCall(
+  name: string,
+  argsJson: string,
+  allowedNames?: ReadonlySet<string>
+): { name: string; arguments: string } {
   const isJson = (s: string): boolean => {
     if (!s) return false
     try { JSON.parse(s); return true } catch { return false }
   }
-  let finalName = name
+  let finalName = name.trim()
   let finalArgs = argsJson || '{}'
+  // 占位槽只用于满足上游数量门槛，永远不是真实工具。
+  if (finalName.startsWith('__trae_client_tool_slot_')) return { name: '', arguments: '{}' }
   if (finalName === 'run_mcp') {
     try {
       const parsed = JSON.parse(finalArgs)
       if (parsed && typeof parsed === 'object' && typeof parsed.tool_name === 'string' && parsed.tool_name) {
-        finalName = parsed.tool_name
+        finalName = parsed.tool_name.trim()
         let a = parsed.args
         if (typeof a === 'string') {
           try { a = JSON.parse(a) } catch { /* 保留字符串 */ }
@@ -546,14 +565,24 @@ export function unwrapAgentV3ToolCall(name: string, argsJson: string): { name: s
     } catch { /* 原样透传 */ }
   }
   if (!isJson(finalArgs)) finalArgs = '{}'
+  if (allowedNames) {
+    if (!allowedNames.has(finalName) && finalName.startsWith('client_') && allowedNames.has(finalName.slice(7))) {
+      finalName = finalName.slice(7)
+    }
+    if (!allowedNames.has(finalName)) return { name: '', arguments: finalArgs }
+  }
   return { name: finalName, arguments: finalArgs }
 }
 
-function resolveToolCalls(acc: Map<string, AgentV3ToolAccum>): Array<{ id: string; name: string; arguments: string }> {
+function resolveToolCalls(
+  acc: Map<string, AgentV3ToolAccum>,
+  allowedNames?: ReadonlySet<string>
+): Array<{ id: string; name: string; arguments: string }> {
   const out: Array<{ id: string; name: string; arguments: string }> = []
   for (const tc of acc.values()) {
     const merged = mergeAgentV3ToolArgs(tc.frags)
-    const unwrapped = unwrapAgentV3ToolCall(tc.name, merged)
+    const unwrapped = unwrapAgentV3ToolCall(tc.name, merged, allowedNames)
+    if (unwrapped.name === '') continue
     out.push({ id: tc.id, name: unwrapped.name, arguments: unwrapped.arguments })
   }
   return out
@@ -580,7 +609,8 @@ export function agentV3StreamToOpenAIStream(
   model: string,
   onErr?: (se: SOLOStreamError) => void,
   onTruncated?: (info: { kind: string; contentChars: number; reasoningChars: number; sawToolCalls: boolean; sawUsage: boolean }) => void,
-  onFirstOutput?: () => void
+  onFirstOutput?: () => void,
+  allowedNames?: ReadonlySet<string>
 ): ReadableStream<Uint8Array> {
   return new ReadableStream({
     async start(controller) {
@@ -666,7 +696,7 @@ export function agentV3StreamToOpenAIStream(
 
       const emitTerminal = (): void => {
         if (taskCompletion === false && !sawAnyOutput()) { emitNoContent(); return }
-        const calls = resolveToolCalls(toolAcc)
+        const calls = resolveToolCalls(toolAcc, allowedNames)
         for (let i = 0; i < calls.length; i++) {
           const tc = calls[i]
           writeChunk({
@@ -818,7 +848,7 @@ export function agentV3StreamToOpenAIStream(
 export function aggregateAgentV3Sse(
   text: string,
   model: string,
-  opts?: { readError?: boolean }
+  opts?: { readError?: boolean; allowedNames?: ReadonlySet<string> }
 ): {
   resp: Record<string, any> | null
   err: SOLOStreamError | null
@@ -894,7 +924,7 @@ export function aggregateAgentV3Sse(
     }
   }
   if (upstreamErr) return { resp: null, err: upstreamErr, truncated: null }
-  const calls = resolveToolCalls(toolAcc)
+  const calls = resolveToolCalls(toolAcc, opts?.allowedNames)
   const message: Record<string, any> = { role: 'assistant', content: fullContent }
   if (fullReasoning) message['reasoning_content'] = fullReasoning
   if (calls.length > 0) {

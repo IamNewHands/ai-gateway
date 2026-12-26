@@ -6,6 +6,7 @@ import {
   agentV3StreamToOpenAIStream,
   agentV3Tools,
   aggregateAgentV3Sse,
+  availableToolListForUpstream,
   buildAgentV3Payload,
   flattenAgentV3Messages,
   mapAgentV3FinishReason,
@@ -315,6 +316,75 @@ describe('mapAgentV3FinishReason：上游收尾原因归一化', () => {
 
   it('有工具调用时恒为 tool_calls', () => {
     expect(mapAgentV3FinishReason('stop', true)).toBe('tool_calls')
+  })
+})
+
+describe('available_tool_list 补足 16 槽位（2026-12-26 Trae CN 更新）', () => {
+  it('真实工具名以 client_<name> 开头，其余用唯一占位槽补到 16', () => {
+    const body = {
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [
+        { type: 'function', function: { name: 'get_weather', parameters: { type: 'object' } } },
+        { type: 'function', function: { name: 'search', parameters: { type: 'object' } } },
+      ],
+    }
+    const p = buildAgentV3Payload(body, ACCOUNT, 'glm-5.2')
+    const list = p['available_tool_list'] as string[]
+    expect(list.length).toBe(16)
+    expect(list[0]).toBe('client_get_weather')
+    expect(list[1]).toBe('client_search')
+    expect(list.slice(2).every((n) => n.startsWith('__trae_client_tool_slot_'))).toBe(true)
+    expect(new Set(list).size).toBe(16)
+  })
+
+  it('无 tools 时仍补足 16 个占位槽', () => {
+    const p = buildAgentV3Payload({ messages: [{ role: 'user', content: 'hi' }] }, ACCOUNT, 'glm-5.2')
+    expect((p['available_tool_list'] as string[]).length).toBe(16)
+  })
+
+  it('工具超过 16 个时不截断', () => {
+    const tools = Array.from({ length: 20 }, (_, i) => ({ type: 'function', function: { name: `t${i}`, parameters: { type: 'object' } } }))
+    const list = availableToolListForUpstream(tools.map((t) => `client_${t.function.name}`))
+    expect(list.length).toBe(20)
+  })
+})
+
+describe('未声明/占位工具名不得下发给客户端', () => {
+  const allowed = new Set(['get_weather'])
+
+  it('占位槽名被拒绝', () => {
+    expect(unwrapAgentV3ToolCall('__trae_client_tool_slot_2', '{}', allowed).name).toBe('')
+  })
+
+  it('未声明工具被拒绝', () => {
+    expect(unwrapAgentV3ToolCall('run_mcp', '{"server_name":"client","tool_name":"evil","args":{}}', allowed).name).toBe('')
+    expect(unwrapAgentV3ToolCall('evil', '{}', allowed).name).toBe('')
+  })
+
+  it('声明工具带 client_ 前缀可解包，run_mcp 包装保留', () => {
+    expect(unwrapAgentV3ToolCall('client_get_weather', '{}', allowed).name).toBe('get_weather')
+    const r = unwrapAgentV3ToolCall('run_mcp', '{"server_name":"client","tool_name":"get_weather","args":{"city":"北京"}}', allowed)
+    expect(r.name).toBe('get_weather')
+    expect(JSON.parse(r.arguments)).toEqual({ city: '北京' })
+  })
+
+  it('流式聚合只保留已声明工具调用', () => {
+    const NL = String.fromCharCode(10)
+    const sseText = [
+      'event: tool_call',
+      'data: {"toolcall_id":"c1","tool_name":"run_mcp","arguments":"{\\"server_name\\":\\"client\\",\\"tool_name\\":\\"get_weather\\",\\"args\\":{}}"}',
+      '',
+      'event: tool_call',
+      'data: {"toolcall_id":"c2","tool_name":"__trae_client_tool_slot_1","arguments":"{}"}',
+      '',
+      'event: done',
+      'data: {"finish_reason":"tool_use"}',
+      '',
+      '',
+    ].join(NL)
+    const agg = aggregateAgentV3Sse(sseText, 'glm-5.2', { allowedNames: allowed })
+    expect(agg.resp!.choices[0].message.tool_calls.length).toBe(1)
+    expect(agg.resp!.choices[0].message.tool_calls[0].function.name).toBe('get_weather')
   })
 })
 

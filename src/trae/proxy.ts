@@ -17,7 +17,7 @@ import { TRAE_CONNECT_DEADLINES_MS, TRAE_DEFAULT_MODEL, TRAE_KEEPALIVE_MS, TRAE_
 import { chatStream, chatWorkStream, exchangeToken, extractLastUserPrompt, isTraeAccessRejected, isTraeQuotaError, isTraeRateLimitError, isTraeRequestSideError, needsTraeRefresh, parseAuth, probeTraeCredits, type TraeConnectTiming } from './upstream'
 import { isRemoteOnlyModel, RemoteQueryTooLargeError, TRAE_REMOTE_QUERY_MAX_CHARS, type HistoryBudget } from './payload'
 import { aggregateSoloSse, aggregateWorkSse, soloStreamToOpenAIStream, workStreamToOpenAIStream } from './sse'
-import { aggregateAgentV3Sse, agentV3StreamToOpenAIStream, chatAgentV3Stream } from './agent-v3'
+import { aggregateAgentV3Sse, agentV3StreamToOpenAIStream, agentV3Tools, chatAgentV3Stream } from './agent-v3'
 import { aggregateWebSse, webStreamToOpenAIStream } from './web-sse'
 import { createRemoteSession, effectiveRemoteConcurrency, preflightFirstModelEvent, streamRemoteEvents, stopRemoteSession, type RemoteSessionTrace } from './remote'
 import { countImageBlocks, historyHasToolProtocol, prepareRemoteMessages } from './remote-messages'
@@ -194,7 +194,7 @@ async function testTraeModelViaAgentV3(account: TraeAccount, configName: string)
     }, configName)
     if (!resp.body) return { success: false, message: '官方通道返回空响应体' }
     const text = await resp.text()
-    const agg = aggregateAgentV3Sse(text, configName)
+    const agg = aggregateAgentV3Sse(text, configName, { allowedNames: new Set<string>() })
     if (agg.err) {
       return { success: false, statusCode: 200, message: `官方通道返回错误: ${agg.err.msg.substring(0, 200)}` }
     }
@@ -764,6 +764,7 @@ export async function executeAgentV3Request(
   if (accounts.length === 0) return null
 
   const cd = resolveTraeCooldown(provider)
+  const allowedNames = new Set(agentV3Tools(body['tools']).names)
   const tried = new Set<string>()
   let transportAttempts = 0
   let retryAccount: TraeAccount | null = null
@@ -842,7 +843,7 @@ export async function executeAgentV3Request(
           writeLog(env, 'warn', msg).catch(() => { /* 日志失败不影响流 */ })
         }, () => {
           void noteTraeSuccess(env, provider.id, account.uid).catch(() => { /* 记账失败不影响流 */ })
-        }),
+        }, allowedNames),
         keepAliveMs,
         idleTimeoutMs,
         (reason) => {
@@ -866,7 +867,7 @@ export async function executeAgentV3Request(
 
     let readError = false
     const text = await resp.text().catch(() => { readError = true; return '' })
-    const agg = aggregateAgentV3Sse(text, configName, { readError })
+    const agg = aggregateAgentV3Sse(text, configName, { readError, allowedNames })
     // 上游以 `task_completion=false` 收尾且零产出 = 拒答：不是账号故障，换号重放大概率同样被拒，
     // 继续轮转只会白烧轮转位，最后还会落进「503 账号池无可用账号」——把上游拒答误报成池坏了。
     // 直接回具名 502（可重试、不罚号），与流式路径的 upstream_no_content 错误帧同一口径。
