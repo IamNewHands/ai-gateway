@@ -868,9 +868,11 @@ export async function executeAgentV3Request(
     let readError = false
     const text = await resp.text().catch(() => { readError = true; return '' })
     const agg = aggregateAgentV3Sse(text, configName, { readError, allowedNames })
-    // 上游以 `task_completion=false` 收尾且零产出 = 拒答：不是账号故障，换号重放大概率同样被拒，
-    // 继续轮转只会白烧轮转位，最后还会落进「503 账号池无可用账号」——把上游拒答误报成池坏了。
-    // 直接回具名 502（可重试、不罚号），与流式路径的 upstream_no_content 错误帧同一口径。
+    // 零正文 + 零工具调用收尾 = 不完整响应：既包含 `task_completion=false` 的拒答，也包含只吐了
+    // 一段 thought 就空收尾（v4.20.3 / issue #155），以及干脆没带 task_completion 的空收尾。
+    // 这种结果没有可交付的答案，不能回 200 + stop 让客户端当成功（既不重试也无从归因）。
+    // 直接回具名 502（可重试、不罚号），与流式路径的 upstream_no_content 错误帧同一口径；
+    // 继续换号轮转只会白烧轮转位，最后落进「503 账号池无可用账号」把上游问题误报成池坏了。
     if (agg.truncated?.kind === 'no_content') {
       const info = agg.truncated
       const msg = '[trae-agent-v3-agg] provider=' + provider.id + ' uid=' + account.uid + ' model=' + configName
@@ -881,8 +883,8 @@ export async function executeAgentV3Request(
       return openaiError(
         502,
         'upstream_no_content',
-        'TRAE agent-v3 上游以 task_completion=false 收尾且零产出（拒答，非正常空回复）：'
-          + '不是账号限流/额度问题，换号重放同样被拒。'
+        'TRAE agent-v3 上游零正文/零工具调用收尾（不完整响应，可重试）：'
+          + '不是账号限流/额度问题，按可重试的服务端失败处理。'
       )
     }
     if (agg.err) {

@@ -757,6 +757,18 @@ Cline 的「账号徽章 + 账号名」那套被搬到了 OpenCode 提供商卡�
 非流式聚合标记、`mapAgentV3FinishReason` 三向映射与 tool_calls 优先级）；
 `npx vitest run --pool=threads` 全量 164 文件 / 3766 例通过，`npx tsc --noEmit` 干净。
 
+**2026-12-27 补齐（移植 dsh-connect-trae v4.20.3 / issue #155）**：上面这条判定原来只看
+`task_completion === false`，且把 `reasoningChars > 0` 也算作「有产出」。上游还会先吐一段 thought、
+随后零正文收尾；此时旧逻辑会走正常收尾，客户端拿到空答案仍当成功。现在的口径：
+
+- 流式：`emitTerminal` 一律先解出工具调用，**只有「零正文 + 零工具调用」**才发
+  `upstream_no_content` 错误帧（不再单看 `task_completion` 字段）；推理不算答案。
+- 错误帧补 `finish_reason` / `task_completion`（有值才带）便于归因，仍然不补 OpenAI 的
+  `finish_reason`，语义保持「可重试的服务端失败」。
+- 非流式：`aggregateAgentV3Sse` 的 `noContent` 同样去掉 `fullReasoning` 条件；`proxy.ts` 出口文案
+  从「拒答、换号重放同样被拒」改为「不完整响应、可重试」，502 状态码不变。
+
+新增 6 例（只有 thought、无 `task_completion` 的空收尾、错误帧带 `finish_reason`、非流式对应三例）。
 **没做的**：v4.20.1 的 CN 图片上传（`get_resource_upload_url` → CRC32 PUT → `commit_resource_upload_result`）
 与 UID 融合归一化未移植；ai-gateway 的 agent-v3 里图片块仍拍平成 `[an image, which this model can't see]`。
 命中率也低：插件把 CN 主对话整体切到 agent-v3，网关只在 SOLO 撞 403 `access_rejected` 时才兜底。

@@ -662,19 +662,28 @@ export function agentV3StreamToOpenAIStream(
 
       const writeDone = (): void => { controller.enqueue(encodeSse('[DONE]')) }
 
-      /** 零产出：既没有正文/推理，也没有工具调用。 */
-      const sawAnyOutput = (): boolean => contentChars > 0 || reasoningChars > 0 || toolAcc.size > 0
+      /**
+       * 零产出：没有正文，也没有可下发的工具调用。**只有推理（thought）不算产出**。
+       *
+       * v4.20.3 / issue #155：上游会先吐一段 thought、随后零正文收尾；把推理算作产出会
+       * 让这种「不完整响应」伪装成正常 stop，客户端既不重试也无从归因。
+       */
+      const hasAnswer = (calls: number): boolean => contentChars > 0 || calls > 0
 
       /**
-       * 上游以 `task_completion=false` 收尾且全程零产出 = 拒答，不是「空回复成功」。
+       * 零正文 + 零工具调用收尾 = 不完整响应，不是「空回复成功」。
        *
        * 此前这里无条件合成 finish_reason + [DONE]：客户端拿到空答案却以为成功，既不报错
        * 也不重试（2026-12-25 DSH 实测：长历史 + 工具结果累积后反复触发，同一条件下
        * dsh-connect-trae 报 "agent-v3 ended with task_completion=false and no content"）。
        *
-       * 现在发具名 error 帧：OpenAI 官方 SDK 见到 `data:{"error":...}` 即抛 APIError，
-       * 客户端据此走可重试失败；这里**不补 finish_reason**，避免宽松客户端读成正常收尾。
-       * 刻意不走 onErr（流内业务错误通道）：这不是账号故障，不能触发罚号/冷却。
+       * 也**不能只认 task_completion=false**：上游会先发一段 thought 再空收尾（v4.20.3 /
+       * issue #155），把推理算作答完同样会静默交出空答案。
+       *
+       * 发具名 error 帧：OpenAI 官方 SDK 见到 `data:{"error":...}` 即抛 APIError，
+       * 客户端据此走可重试失败（502 服务端档，可换号/重试）；这里**不补 finish_reason**，
+       * 避免宽松客户端读成正常收尾。刻意不走 onErr（流内业务错误通道）：这不是账号故障，
+       * 不能触发罚号/冷却。
        */
       const emitNoContent = (): void => {
         if (onTruncated) {
@@ -684,9 +693,14 @@ export function agentV3StreamToOpenAIStream(
         }
         const errFrame = {
           error: {
-            message: 'Trae agent-v3 上游以 task_completion=false 收尾且零产出（拒答，非正常空回复）',
+            message: taskCompletion === false
+              ? 'Trae agent-v3 上游以 task_completion=false 收尾且零正文/零工具调用（不完整响应，可重试）'
+              : 'Trae agent-v3 上游零正文/零工具调用收尾（不完整响应，可重试）',
             type: 'upstream_no_content',
             code: 'upstream_no_content',
+            // 保留归因信息：客户端与日志据此区分「上游拒答」与「被截断」。
+            ...(upstreamFinish ? { finish_reason: upstreamFinish } : {}),
+            ...(typeof taskCompletion === 'boolean' ? { task_completion: taskCompletion } : {}),
           },
         }
         controller.enqueue(encodeSse(JSON.stringify(errFrame)))
@@ -695,8 +709,10 @@ export function agentV3StreamToOpenAIStream(
       }
 
       const emitTerminal = (): void => {
-        if (taskCompletion === false && !sawAnyOutput()) { emitNoContent(); return }
         const calls = resolveToolCalls(toolAcc, allowedNames)
+        // 零正文、零工具调用 = 不完整响应（含 task_completion=false 的拒答）。不再单看
+        // task_completion 字段：字段缺失的空收尾同样不能当成功（v4.20.3 / issue #155）。
+        if (!hasAnswer(calls.length)) { emitNoContent(); return }
         for (let i = 0; i < calls.length; i++) {
           const tc = calls[i]
           writeChunk({
@@ -931,10 +947,10 @@ export function aggregateAgentV3Sse(
     message['tool_calls'] = calls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } }))
   }
   /**
-   * `task_completion=false` 且零产出 = 上游拒答，不能落成 200 + finish_reason=stop：
-   * 客户端会当成功，既不重试也无从归因（同流式 emitNoContent）。
+   * 零正文 + 零工具调用 = 不完整响应，不能落成 200 + finish_reason=stop：
+   * 客户端会当成功，既不重试也无从归因（同流式 emitNoContent）。只有 reasoning 不算答案。
    */
-  const noContent = taskCompletion === false && fullContent === '' && fullReasoning === '' && calls.length === 0
+  const noContent = fullContent === '' && calls.length === 0
   let finishReason = mapAgentV3FinishReason(upstreamFinish, calls.length > 0)
   if (!sawDone && calls.length === 0) finishReason = 'length'
   const resp: Record<string, any> = {

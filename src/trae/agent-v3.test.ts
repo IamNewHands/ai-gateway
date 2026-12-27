@@ -307,6 +307,56 @@ describe('task_completion=false 且零产出：不得伪装成正常空回复（
   })
 })
 
+describe('零正文收尾一律判为不完整响应（v4.20.3 / issue #155）', () => {
+  const NL = String.fromCharCode(10)
+  const thoughtOnly = ['event: thought', 'data: {"reasoning_content":"想一想"}', '', '', 'event: turn_completion', 'data: {"task_completion":false}', '', ''].join(NL)
+  const noFlagEmpty = ['event: turn_completion', 'data: {}', '', ''].join(NL)
+  const doneEmpty = ['event: done', 'data: {"finish_reason":"end_turn"}', '', ''].join(NL)
+
+  it('流式：只有 thought 也算零产出（不得落成正常 stop）', async () => {
+    const sse = await collect(agentV3StreamToOpenAIStream(sseStream(thoughtOnly), 'glm-5.2'))
+    const frames = dataFrames(sse)
+    const errFrame = frames.find((f) => f && f.error)
+    expect(errFrame.error.code).toBe('upstream_no_content')
+    expect(errFrame.error.task_completion).toBe(false)
+    const chunks = frames.filter((f) => f && f.object === 'chat.completion.chunk')
+    expect(chunks.some((c) => c.choices[0].finish_reason)).toBe(false)
+  })
+
+  it('流式：没有 task_completion 字段的空收尾同样判不完整', async () => {
+    for (const raw of [noFlagEmpty, doneEmpty]) {
+      const sse = await collect(agentV3StreamToOpenAIStream(sseStream(raw), 'glm-5.2'))
+      expect(sse).toContain('upstream_no_content')
+    }
+  })
+
+  it('流式：错误帧保留上游 finish_reason 便于归因', async () => {
+    const sse = await collect(agentV3StreamToOpenAIStream(sseStream(doneEmpty), 'glm-5.2'))
+    const errFrame = dataFrames(sse).find((f) => f && f.error)
+    expect(errFrame.error.finish_reason).toBe('end_turn')
+    expect(errFrame.error.task_completion).toBeUndefined()
+  })
+
+  it('非流式：只有 reasoning、无正文无工具调用 → no_content', () => {
+    const agg = aggregateAgentV3Sse(thoughtOnly, 'glm-5.2')
+    expect(agg.err).toBeNull()
+    expect(agg.truncated?.kind).toBe('no_content')
+    expect(agg.truncated?.reasoningChars).toBeGreaterThan(0)
+  })
+
+  it('非流式：没有 task_completion 字段的空收尾同样标 no_content', () => {
+    expect(aggregateAgentV3Sse(noFlagEmpty, 'glm-5.2').truncated?.kind).toBe('no_content')
+    expect(aggregateAgentV3Sse(doneEmpty, 'glm-5.2').truncated?.kind).toBe('no_content')
+  })
+
+  it('非流式：有工具调用时不算零产出', () => {
+    const sse = ['event: tool_call', 'data: {"toolcall_id":"c1","tool_name":"client_echo","arguments":"{}"}', '', '', 'event: turn_completion', 'data: {"task_completion":false}', '', ''].join(NL)
+    const agg = aggregateAgentV3Sse(sse, 'glm-5.2', { allowedNames: new Set(['echo']) })
+    expect(agg.truncated).toBeNull()
+    expect(agg.resp?.choices[0].message.tool_calls[0].function.name).toBe('echo')
+  })
+})
+
 describe('mapAgentV3FinishReason：上游收尾原因归一化', () => {
   it('end_turn → stop、max_tokens → length、tool_use → tool_calls', () => {
     expect(mapAgentV3FinishReason('end_turn')).toBe('stop')
